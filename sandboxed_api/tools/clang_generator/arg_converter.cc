@@ -14,6 +14,7 @@
 
 #include "sandboxed_api/tools/clang_generator/arg_converter.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <memory>
 #include <optional>
@@ -23,11 +24,13 @@
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 #include "absl/functional/overload.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/ascii.h"
+#include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
@@ -37,11 +40,16 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclCXX.h"
+#include "clang/AST/DeclTemplate.h"
 #include "clang/AST/Expr.h"
 #include "clang/AST/Mangle.h"
+#include "clang/AST/PrettyPrinter.h"
+#include "clang/AST/TemplateBase.h"
 #include "clang/AST/Type.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Basic/LLVM.h"
+#include "clang/Basic/Linkage.h"
+#include "clang/Basic/Specifiers.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include "sandboxed_api/tools/clang_generator/annotations.h"
@@ -119,6 +127,163 @@ bool HasUnsoundUnionMemberAnnotations(const RecordAnnotations* rec_ann,
   return false;
 }
 
+// Returns true if `record` has a field annotated with `SANDBOX_OPAQUE_PTR`. The
+// check also includes the records that `record` contains by value (fields,
+// array elements, and anonymous members) and its C++ base classes, because the
+// struct copy includes all of them.
+bool HasSandboxOpaqueField(const clang::RecordDecl& record,
+                           const ConversionContext& conv_ctx) {
+  const clang::RecordDecl* def = record.getDefinition();
+  if (def == nullptr) {
+    return false;
+  }
+  if (const auto* cxx_def = llvm::dyn_cast<clang::CXXRecordDecl>(def)) {
+    for (const clang::CXXBaseSpecifier& base : cxx_def->bases()) {
+      if (const clang::RecordDecl* base_rec = base.getType()->getAsRecordDecl();
+          base_rec != nullptr && HasSandboxOpaqueField(*base_rec, conv_ctx)) {
+        return true;
+      }
+    }
+  }
+  const RecordAnnotations* rec_ann = LookupRecordAnnotations(*def, conv_ctx);
+  for (const clang::FieldDecl* field : def->fields()) {
+    if (rec_ann != nullptr && !field->getName().empty()) {
+      for (const DataMemberAnnotations& member : rec_ann->member_annotations) {
+        if (member.name == field->getName() &&
+            member.ptr_dir == PointerDir::kSandboxOpaque) {
+          return true;
+        }
+      }
+    }
+    const clang::RecordDecl* nested = def->getASTContext()
+                                          .getBaseElementType(field->getType())
+                                          ->getAsRecordDecl();
+    if (nested != nullptr && HasSandboxOpaqueField(*nested, conv_ctx)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true if `decl` is publicly accessible from global scope and has
+// external formal linkage outside any anonymous namespace or local scope.
+bool IsExternallyNameableDecl(const clang::NamedDecl* decl) {
+  if (decl == nullptr || decl->isInAnonymousNamespace() ||
+      !decl->isExternallyVisible() || !decl->hasExternalFormalLinkage()) {
+    return false;
+  }
+  if (const auto* tag = llvm::dyn_cast<clang::TagDecl>(decl)) {
+    if (const auto* cxx = llvm::dyn_cast<clang::CXXRecordDecl>(tag);
+        cxx != nullptr && cxx->isLambda()) {
+      return false;
+    }
+    if (tag->getIdentifier() == nullptr &&
+        tag->getTypedefNameForAnonDecl() == nullptr) {
+      return false;
+    }
+  }
+  for (const clang::Decl* cur = decl; cur != nullptr;
+       cur = llvm::dyn_cast_or_null<clang::Decl>(cur->getDeclContext())) {
+    if (cur->getAccess() == clang::AS_private ||
+        cur->getAccess() == clang::AS_protected) {
+      return false;
+    }
+    if (const clang::DeclContext* dc = cur->getDeclContext();
+        dc != nullptr && dc->isFunctionOrMethod()) {
+      return false;
+    }
+  }
+  return true;
+}
+
+// Returns true if canonical `type` can be spelled unambiguously at global scope
+// in generated host code (external linkage, no anonymous-namespace or local
+// entities, no unnamed/lambda tags, and no private/protected nested types).
+bool IsExternallyNameableType(const clang::ASTContext& context,
+                              clang::QualType type) {
+  auto check_type = [&](auto& self, clang::QualType qt) -> bool {
+    if (qt.isNull()) {
+      return false;
+    }
+    clang::QualType canon = qt.getCanonicalType().getUnqualifiedType();
+    const clang::Linkage linkage = canon->getLinkage();
+    if (!clang::isExternallyVisible(linkage) ||
+        !clang::isExternalFormalLinkage(linkage)) {
+      return false;
+    }
+    if (canon->isPointerType() || canon->isReferenceType()) {
+      return self(self, canon->getPointeeType());
+    }
+    if (canon->isArrayType()) {
+      return self(self, context.getBaseElementType(canon));
+    }
+    if (const auto* mpt = canon->getAs<clang::MemberPointerType>()) {
+      const clang::CXXRecordDecl* cls = mpt->getMostRecentCXXRecordDecl();
+      return cls != nullptr && IsExternallyNameableDecl(cls) &&
+             self(self, mpt->getPointeeType());
+    }
+    if (const auto* fn = canon->getAs<clang::FunctionProtoType>()) {
+      if (!self(self, fn->getReturnType())) {
+        return false;
+      }
+      for (clang::QualType param_type : fn->getParamTypes()) {
+        if (!self(self, param_type)) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if (const clang::TagDecl* tag = canon->getAsTagDecl()) {
+      if (!IsExternallyNameableDecl(tag)) {
+        return false;
+      }
+      if (const auto* spec =
+              llvm::dyn_cast<clang::ClassTemplateSpecializationDecl>(tag)) {
+        if (!IsExternallyNameableDecl(spec->getSpecializedTemplate())) {
+          return false;
+        }
+        auto check_arg = [&](auto& arg_self,
+                             const clang::TemplateArgument& arg) -> bool {
+          switch (arg.getKind()) {
+            case clang::TemplateArgument::Type:
+              return self(self, arg.getAsType());
+            case clang::TemplateArgument::Declaration:
+              return IsExternallyNameableDecl(arg.getAsDecl()) &&
+                     self(self, arg.getParamTypeForDecl());
+            case clang::TemplateArgument::Integral:
+              return self(self, arg.getIntegralType());
+            case clang::TemplateArgument::NullPtr:
+              return self(self, arg.getNullPtrType());
+            case clang::TemplateArgument::Template:
+            case clang::TemplateArgument::TemplateExpansion:
+              return IsExternallyNameableDecl(
+                  arg.getAsTemplateOrTemplatePattern().getAsTemplateDecl());
+            case clang::TemplateArgument::Pack:
+              for (const clang::TemplateArgument& elem : arg.pack_elements()) {
+                if (!arg_self(arg_self, elem)) {
+                  return false;
+                }
+              }
+              return true;
+            case clang::TemplateArgument::StructuralValue:
+              return self(self, arg.getStructuralValueType());
+            default:
+              return true;
+          }
+        };
+        for (const clang::TemplateArgument& arg :
+             spec->getTemplateArgs().asArray()) {
+          if (!check_arg(check_arg, arg)) {
+            return false;
+          }
+        }
+      }
+    }
+    return true;
+  };
+  return check_type(check_type, type);
+}
+
 // Describes a non-record type that is not deeply trivially copyable, as a
 // phrase that reads after "unsupported pointee type: ".
 std::string DescribeUncopyableType(clang::QualType type) {
@@ -131,8 +296,14 @@ std::string DescribeUncopyableType(clang::QualType type) {
         "alone ever calls it",
         type.getAsString());
   }
+  if (type->isMemberPointerType()) {
+    return absl::Substitute("'$0' is a pointer-to-member", type.getAsString());
+  }
   if (type->isPointerType()) {
     return absl::Substitute("'$0' is a pointer", type.getAsString());
+  }
+  if (type->isReferenceType()) {
+    return absl::Substitute("'$0' is a reference", type.getAsString());
   }
   if (type->isArithmeticType() || type->isAnyComplexType() ||
       type->isBitIntType()) {
@@ -144,6 +315,7 @@ std::string DescribeUncopyableType(clang::QualType type) {
 
 // Returns true if the type is trivially copyable and wouldn't involve complex
 // lifetimes or aliasing (e.g., struct with pointer fields that are outputs).
+// The fields of C++ base classes are checked like the record's own fields.
 //
 // When it returns false and `reason` is non-null, `*reason` is set to a phrase
 // naming the field that is actually at fault. `*reason` is left untouched when
@@ -155,7 +327,8 @@ std::string DescribeUncopyableType(clang::QualType type) {
 bool IsDeeplyTriviallyCopyableType(
     const clang::ASTContext& context, clang::QualType type,
     const ConversionContext& conv_ctx, std::string* reason = nullptr,
-    bool in_array = false, bool in_callback = false, bool in_union = false) {
+    bool in_array = false, bool in_callback = false, bool in_union = false,
+    bool in_base = false) {
   if (type.isNull()) {
     if (reason != nullptr) {
       *reason = "the type is not known here";
@@ -176,7 +349,7 @@ bool IsDeeplyTriviallyCopyableType(
   if (auto* const_array_type = context.getAsConstantArrayType(type)) {
     return IsDeeplyTriviallyCopyableType(
         context, const_array_type->getElementType(), conv_ctx, reason,
-        /*in_array=*/true, in_callback, in_union);
+        /*in_array=*/true, in_callback, in_union, in_base);
   }
 
   if (auto* record_decl = type->getAsRecordDecl(); record_decl != nullptr) {
@@ -201,6 +374,22 @@ bool IsDeeplyTriviallyCopyableType(
                                    type.getAsString());
       }
       return false;
+    }
+
+    if (const auto* cxx_def = llvm::dyn_cast<clang::CXXRecordDecl>(def)) {
+      for (const clang::CXXBaseSpecifier& base : cxx_def->bases()) {
+        std::string base_reason;
+        if (!IsDeeplyTriviallyCopyableType(context, base.getType(), conv_ctx,
+                                           &base_reason, in_array, in_callback,
+                                           in_union, /*in_base=*/true)) {
+          if (reason != nullptr) {
+            *reason = absl::Substitute("base '$0' of '$1': $2",
+                                       base.getType().getAsString(),
+                                       type.getAsString(), base_reason);
+          }
+          return false;
+        }
+      }
     }
 
     const RecordAnnotations* rec_ann = LookupRecordAnnotations(*def, conv_ctx);
@@ -236,7 +425,9 @@ bool IsDeeplyTriviallyCopyableType(
           }
         }
       }
-      if (is_opaque) {
+      // A reference field cannot hold a sandbox address. Thus, the recursive
+      // check below rejects it, also when it is marked SANDBOX_OPAQUE_PTR.
+      if (is_opaque && !field->getType()->isReferenceType()) {
         continue;
       }
       if (has_callback_typedef) {
@@ -248,13 +439,17 @@ bool IsDeeplyTriviallyCopyableType(
           }
           return false;
         }
-        if (in_array || in_callback) {
+        if (in_array || in_callback || in_base) {
           if (reason != nullptr) {
             *reason = absl::Substitute(
                 in_callback ? "field $0 of '$1': callback fields in callback "
                               "struct arguments are not supported"
-                            : "field $0 of '$1': callback fields inside an "
-                              "array are not supported",
+                : in_array  ? "field $0 of '$1': callback fields inside an "
+                              "array are not supported"
+                            : "field $0 of '$1': callback fields inherited "
+                              "from a base class are not supported (mark "
+                              "the field SANDBOX_OPAQUE_PTR if only the "
+                              "sandboxee calls it)",
                 std::string(field_name), type.getAsString());
           }
           return false;
@@ -265,7 +460,7 @@ bool IsDeeplyTriviallyCopyableType(
       std::string field_reason;
       if (!IsDeeplyTriviallyCopyableType(context, field->getType(), conv_ctx,
                                          &field_reason, in_array, in_callback,
-                                         fields_in_union)) {
+                                         fields_in_union, in_base)) {
         if (reason != nullptr) {
           *reason = field_name.empty()
                         ? absl::Substitute("anonymous member of '$0': $1",
@@ -1419,6 +1614,23 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
             if (cur_record == nullptr || cur_record->hasFlexibleArrayMember()) {
               return false;
             }
+            // Inferred syncs can only name fields of the record itself, but
+            // the struct copy also includes the fields of its C++ bases. Thus,
+            // check the bases like a by-value struct: a pointer field in a base
+            // (other than SANDBOX_OPAQUE_PTR) stops the inference. The final
+            // `IsDeeplyTriviallyCopyableType()` check then reports it, so the
+            // struct sync does not silently scrub the field to nullptr.
+            if (const auto* cxx_record =
+                    llvm::dyn_cast<clang::CXXRecordDecl>(cur_record)) {
+              for (const clang::CXXBaseSpecifier& base : cxx_record->bases()) {
+                if (!IsDeeplyTriviallyCopyableType(
+                        context, base.getType(), conv_ctx, /*reason=*/nullptr,
+                        /*in_array=*/false, /*in_callback=*/false,
+                        /*in_union=*/false, /*in_base=*/true)) {
+                  return false;
+                }
+              }
+            }
             const RecordAnnotations* rec_ann =
                 LookupRecordAnnotations(*cur_record, conv_ctx);
             std::string bad_union_field;
@@ -1583,6 +1795,59 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
             ann.struct_sync = std::move(inferred_syncs);
           }
         }
+      }
+      if (ann.shallow_struct_sync || !ann.struct_sync.empty()) {
+        clang::QualType pointee_type = type->getPointeeType();
+        const clang::RecordDecl* record_decl = pointee_type->getAsRecordDecl();
+        const clang::RecordDecl* record_def =
+            record_decl != nullptr ? record_decl->getDefinition() : nullptr;
+        if (record_def == nullptr) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "pointer argument $0 has unsupported pointee type: '$1' is an "
+              "incomplete type",
+              name, pointee_type.getAsString()));
+        }
+        if (!pointee_type.isTriviallyCopyableType(context)) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "pointer argument $0 has unsupported pointee type: '$1' is not "
+              "trivially copyable",
+              name, pointee_type.getAsString()));
+        }
+        auto check_no_fam = [&](auto& self,
+                                const clang::RecordDecl& rec) -> absl::Status {
+          if (rec.hasFlexibleArrayMember()) {
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0 has unsupported pointee type: '$1' has a "
+                "flexible array member",
+                name, pointee_type.getAsString()));
+          }
+          if (const auto* cxx_rec =
+                  llvm::dyn_cast<clang::CXXRecordDecl>(&rec)) {
+            for (const clang::CXXBaseSpecifier& base : cxx_rec->bases()) {
+              const clang::RecordDecl* base_rec =
+                  base.getType()->getAsRecordDecl();
+              if (base_rec != nullptr && base_rec->getDefinition() != nullptr) {
+                ABSL_RETURN_IF_ERROR(self(self, *base_rec->getDefinition()));
+              }
+            }
+          }
+          for (const clang::FieldDecl* f : rec.fields()) {
+            clang::QualType elem =
+                f->getASTContext().getBaseElementType(f->getType());
+            if (const clang::RecordDecl* nested = elem->getAsRecordDecl()) {
+              const clang::RecordDecl* nested_def = nested->getDefinition();
+              if (nested_def == nullptr) {
+                return absl::InvalidArgumentError(absl::Substitute(
+                    "pointer argument $0 has unsupported pointee type: field "
+                    "$1 of '$2' has incomplete type",
+                    name, f->getNameAsString(), pointee_type.getAsString()));
+              }
+              ABSL_RETURN_IF_ERROR(self(self, *nested_def));
+            }
+          }
+          return absl::OkStatus();
+        };
+        ABSL_RETURN_IF_ERROR(check_no_fam(check_no_fam, *record_def));
       }
       // Set only when the check below runs and fails, which is exactly when
       // the chain can reach the error return.
@@ -2207,6 +2472,14 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
                 sync.access_path, pointee_reason));
           }
         }
+        if (const clang::RecordDecl* pointee_record =
+                ftype->getPointeeType()
+                    ->getBaseElementTypeUnsafe()
+                    ->getAsRecordDecl();
+            pointee_record != nullptr) {
+          ir_sync.has_sandbox_opaque_fields =
+              HasSandboxOpaqueField(*pointee_record, conv_ctx);
+        }
       }
       if (std::holds_alternative<ir::lifetime::Malloc>(ir_sync.lifetime)) {
         if (sync_param.direction == PointerDir::kIn ||
@@ -2249,6 +2522,281 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
       }
       sync_param.members.push_back(std::move(ir_sync));
     }
+
+    if (const clang::RecordDecl* top_def =
+            (top_record != nullptr) ? top_record->getDefinition() : nullptr;
+        top_def != nullptr) {
+      sync_param.has_sandbox_opaque_fields =
+          HasSandboxOpaqueField(*top_def, conv_ctx);
+      absl::flat_hash_set<std::string> covered_paths;
+      const std::string top_arrow = absl::StrCat(name, "->");
+      for (const ir::StructMemberSync& m : sync_param.members) {
+        absl::string_view nested = m.parent_prefix;
+        absl::ConsumePrefix(&nested, top_arrow);
+        std::string rel_path = absl::StrCat(nested, m.member_name);
+        // Only paths through the struct value itself (not through a member
+        // pointer) can be zeroed in the staging copy.
+        if (m.direction == PointerDir::kSandboxOpaque &&
+            !absl::StrContains(nested, "->")) {
+          sync_param.sandbox_opaque_paths.push_back(rel_path);
+        }
+        covered_paths.insert(std::move(rel_path));
+      }
+      for (const ir::StructCallbackField& cb : sync_param.callbacks) {
+        covered_paths.insert(cb.member_name);
+      }
+      // First `SANDBOX_OPAQUE_PTR` field that generated code cannot name.
+      std::string unnameable_opaque_field;
+
+      auto collect_unsynced_ptrs =
+          [&](auto& self, const clang::RecordDecl& cur_rec,
+              absl::string_view prefix, absl::string_view object_prefix,
+              absl::flat_hash_set<const clang::CXXRecordDecl*>& visited_bases,
+              bool in_array, bool in_union, bool enclosing_const,
+              bool enclosing_non_public, absl::string_view unnameable_base,
+              absl::string_view ambiguous_base) -> absl::Status {
+        const RecordAnnotations* rec_ann =
+            LookupRecordAnnotations(cur_rec, conv_ctx);
+        std::string bad_union_field;
+        if (cur_rec.isUnion() &&
+            HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "pointer argument $0: union '$1' field $2 cannot carry "
+              "synchronized buffer, malloc, or callback annotations",
+              name, cur_rec.getNameAsString(), bad_union_field));
+        }
+        // Inherited fields are copied with the struct like its own fields, so
+        // they are scrubbed too. Their paths name the base class (for example
+        // `p->::ns::Base::field`), which also reaches a field that a field of
+        // the derived class hides. `object_prefix` tracks the enclosing `.`
+        // member subobject (empty at the top-level struct) so multi-level
+        // linear bases emit `::GrandBase::field` rather than nesting base
+        // qualifiers, while `visited_bases` detects repeated non-virtual
+        // diamond bases within the same class hierarchy.
+        if (const auto* cxx_rec =
+                llvm::dyn_cast<clang::CXXRecordDecl>(&cur_rec)) {
+          for (const clang::CXXBaseSpecifier& base : cxx_rec->bases()) {
+            const clang::CXXRecordDecl* base_def =
+                base.getType()->getAsCXXRecordDecl();
+            if (base_def != nullptr) {
+              base_def = base_def->getDefinition();
+            }
+            if (base_def == nullptr || base.isVirtual()) {
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "pointer argument $0: base '$1' of '$2' is $3", name,
+                  base.getType().getAsString(), cur_rec.getNameAsString(),
+                  base_def == nullptr ? "incomplete" : "virtual"));
+            }
+            const clang::ASTContext& ast_ctx = base_def->getASTContext();
+            const clang::QualType base_type =
+                base.getType().getCanonicalType().getUnqualifiedType();
+            clang::PrintingPolicy policy(ast_ctx.getLangOpts());
+            policy.SuppressTagKeyword = true;
+            // LLVM 21 renamed `PrintCanonicalTypes` to `PrintAsCanonical`. OSS
+            // builds support LLVM 18+ under C++20, so select the active field
+            // with a dependent `requires` check.
+            [](auto& printing_policy) {
+              if constexpr (requires {
+                              printing_policy.PrintAsCanonical = true;
+                            }) {
+                printing_policy.PrintAsCanonical = true;
+              } else {
+                printing_policy.PrintCanonicalTypes = true;
+              }
+            }(policy);
+            policy.FullyQualifiedName = true;
+            policy.UsePreferredNames = false;
+            const std::string base_name = base_type.getAsString(policy);
+            const std::string next_unnameable_base =
+                !unnameable_base.empty()
+                    ? std::string(unnameable_base)
+                    : (IsExternallyNameableType(ast_ctx, base_type)
+                           ? std::string()
+                           : base_name);
+            const bool is_repeated_base =
+                !visited_bases.insert(base_def->getCanonicalDecl()).second;
+            const std::string next_ambiguous_base =
+                !ambiguous_base.empty()
+                    ? std::string(ambiguous_base)
+                    : (is_repeated_base ? base_name : std::string());
+            ABSL_RETURN_IF_ERROR(
+                self(self, *base_def,
+                     absl::StrCat(object_prefix, "::", base_name, "::"),
+                     object_prefix, visited_bases, in_array, in_union,
+                     enclosing_const,
+                     enclosing_non_public ||
+                         base.getAccessSpecifier() != clang::AS_public,
+                     next_unnameable_base, next_ambiguous_base));
+          }
+        }
+        for (const clang::FieldDecl* field : cur_rec.fields()) {
+          const bool field_non_public =
+              enclosing_non_public || (field->getAccess() != clang::AS_public);
+          clang::QualType ftype = field->getType();
+          const bool field_in_array = in_array || ftype->isArrayType();
+          clang::QualType elem_type =
+              field->getASTContext().getBaseElementType(ftype);
+          const bool field_const = enclosing_const ||
+                                   ftype.isConstQualified() ||
+                                   elem_type.isConstQualified();
+
+          if (field->isAnonymousStructOrUnion() ||
+              (field->getName().empty() &&
+               elem_type->getAsRecordDecl() != nullptr)) {
+            const clang::RecordDecl* anon_rec = elem_type->getAsRecordDecl();
+            const clang::RecordDecl* anon_def =
+                anon_rec != nullptr ? anon_rec->getDefinition() : nullptr;
+            if (anon_def != nullptr) {
+              ABSL_RETURN_IF_ERROR(
+                  self(self, *anon_def, prefix, object_prefix, visited_bases,
+                       field_in_array,
+                       in_union || cur_rec.isUnion() || anon_def->isUnion(),
+                       field_const, field_non_public, unnameable_base,
+                       ambiguous_base));
+            }
+            continue;
+          }
+
+          std::string rel_path = absl::StrCat(prefix, field->getNameAsString());
+          // The generated code cannot set a reference to nullptr, so the struct
+          // copy would send the host address of a reference field to the
+          // sandboxee. Reject reference fields, also SANDBOX_OPAQUE_PTR ones.
+          if (ftype->isReferenceType()) {
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0: field '$1' has reference type '$2', "
+                "which cannot be scrubbed; structs with reference fields "
+                "cannot be synchronized",
+                name, rel_path, ftype.getAsString()));
+          }
+          bool is_sandbox_opaque = false;
+          if (rec_ann != nullptr) {
+            for (const auto& member_ann : rec_ann->member_annotations) {
+              if (member_ann.name == field->getName()) {
+                is_sandbox_opaque =
+                    (member_ann.ptr_dir == PointerDir::kSandboxOpaque);
+                break;
+              }
+            }
+          }
+          if (is_sandbox_opaque) {
+            if (covered_paths.contains(rel_path)) {
+              continue;
+            }
+            if (!field_non_public && !field_const && !field_in_array &&
+                !in_union && !cur_rec.isUnion() && ambiguous_base.empty() &&
+                unnameable_base.empty()) {
+              sync_param.sandbox_opaque_paths.push_back(std::move(rel_path));
+            } else if (unnameable_opaque_field.empty()) {
+              unnameable_opaque_field = std::move(rel_path);
+            }
+            continue;
+          }
+          if (covered_paths.contains(rel_path)) {
+            if (in_union || cur_rec.isUnion()) {
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "pointer argument $0: union field '$1' cannot be "
+                  "synchronized or carry a callback typedef",
+                  name, rel_path));
+            }
+            continue;
+          }
+
+          if (elem_type->isPointerType() || elem_type->isMemberPointerType()) {
+            if (in_union || cur_rec.isUnion()) {
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "pointer argument $0: union field '$1' has non-opaque "
+                  "pointer or member-pointer type '$2'; annotate it with "
+                  "SANDBOX_OPAQUE_PTR if raw scalar/address copy is intended",
+                  name, rel_path, elem_type.getAsString()));
+            }
+            if (!ambiguous_base.empty()) {
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "pointer argument $0: unsynced pointer field '$1' in "
+                  "ambiguous repeated base '$2' of '$3' cannot be scrubbed; "
+                  "annotate the field with SANDBOX_OPAQUE_PTR",
+                  name, rel_path, ambiguous_base, top_def->getNameAsString()));
+            }
+            if (!unnameable_base.empty()) {
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "pointer argument $0: unsynced pointer field '$1' in base "
+                  "'$2' of '$3' without external linkage cannot be named in "
+                  "generated code to scrub it; move the base out of any "
+                  "anonymous namespace or local/private scope, or annotate the "
+                  "field with SANDBOX_OPAQUE_PTR",
+                  name, field->getNameAsString(), unnameable_base,
+                  top_def->getNameAsString()));
+            }
+            if ((elem_type->isFunctionPointerType() ||
+                 elem_type->isMemberPointerType()) &&
+                !ann.shallow_struct_sync) {
+              // Callback typedefs are only translated on the record's own
+              // fields, so they are no option for inherited fields.
+              const bool inherited = absl::StrContains(prefix, "::");
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "pointer argument $0: unsynced $1function or member pointer "
+                  "field '$2' in '$3'; use $4SANDBOX_OPAQUE_PTR, or "
+                  "SANDBOX_SHALLOW_SYNC",
+                  name, inherited ? "inherited " : "", rel_path,
+                  top_def->getNameAsString(),
+                  inherited ? "" : "a callback typedef, "));
+            }
+            if (field_non_public || field_const || field_in_array) {
+              const char* why = field_non_public ? "non-public"
+                                : field_const    ? "const-qualified"
+                                                 : "inside an array";
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "pointer argument $0: unsynced pointer field '$1' is $2 and "
+                  "cannot be scrubbed; annotate it with SANDBOX_OPAQUE_PTR or "
+                  "synchronize it",
+                  name, rel_path, why));
+            }
+            sync_param.unsynced_pointer_paths.push_back(std::move(rel_path));
+          } else if (const clang::RecordDecl* nested_rec =
+                         elem_type->getAsRecordDecl()) {
+            if (const clang::RecordDecl* nested_def =
+                    nested_rec->getDefinition()) {
+              const std::string nested_prefix = absl::StrCat(rel_path, ".");
+              absl::flat_hash_set<const clang::CXXRecordDecl*>
+                  nested_visited_bases;
+              ABSL_RETURN_IF_ERROR(
+                  self(self, *nested_def, nested_prefix, nested_prefix,
+                       nested_visited_bases, field_in_array,
+                       in_union || cur_rec.isUnion() || nested_def->isUnion(),
+                       field_const, field_non_public, unnameable_base,
+                       ambiguous_base));
+            }
+          }
+        }
+        return absl::OkStatus();
+      };
+      absl::flat_hash_set<const clang::CXXRecordDecl*> top_visited_bases;
+      ABSL_RETURN_IF_ERROR(collect_unsynced_ptrs(
+          collect_unsynced_ptrs, *top_def, /*prefix=*/"", /*object_prefix=*/"",
+          top_visited_bases, /*in_array=*/false,
+          /*in_union=*/top_def->isUnion(), /*enclosing_const=*/false,
+          /*enclosing_non_public=*/false, /*unnameable_base=*/"",
+          /*ambiguous_base=*/""));
+      // An `out_ptr` struct with caller-allocated member buffers starts as a
+      // copy of the caller's struct, and generated code zeroes its
+      // `SANDBOX_OPAQUE_PTR` fields by name (see `sandbox_opaque_paths`).
+      const bool has_caller_buffers = std::any_of(
+          sync_param.members.begin(), sync_param.members.end(),
+          [](const ir::StructMemberSync& m) {
+            return m.direction != PointerDir::kSandboxOpaque &&
+                   !std::holds_alternative<ir::lifetime::Malloc>(m.lifetime);
+          });
+      if (sync_param.direction == PointerDir::kOut && has_caller_buffers &&
+          !unnameable_opaque_field.empty()) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "pointer argument $0: SANDBOX_OPAQUE_PTR field '$1' of an out_ptr "
+            "struct with caller-allocated member buffers cannot be zeroed "
+            "before the call, because generated code cannot name it (it is "
+            "non-public, const, in an array or a union, or in an unnameable or "
+            "repeated base); use inout_ptr or make the field nameable",
+            name, unnameable_opaque_field));
+      }
+    }
+
     ir_param.payload = std::move(sync_param);
     return ir_param;
   }
@@ -2429,6 +2977,13 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
       // direction validation above exempts, and for pointer-to-pointer
       // arguments, which it does not classify as buffers. Buffer pointers on
       // regular and callback parameters always carry one.
+      // Look through array types, so that a pointer to an array of structs
+      // (`T (*)[N]`) also records the `SANDBOX_OPAQUE_PTR` fields of `T`.
+      const clang::RecordDecl* pointee_record =
+          type->isPointerType() ? type->getPointeeType()
+                                      ->getBaseElementTypeUnsafe()
+                                      ->getAsRecordDecl()
+                                : nullptr;
       ir_param.payload = ir::BufferParam{
           .direction = ann.ptr_dir.value_or(is_return_value ? PointerDir::kOut
                                                             : PointerDir::kIn),
@@ -2436,6 +2991,9 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
           .lifetime = AnnotationsToLifetimePolicy(ann),
           .context_bound = std::move(ann.context_bound),
           .uninitialized = ann.uninitialized,
+          .has_sandbox_opaque_fields =
+              pointee_record != nullptr &&
+              HasSandboxOpaqueField(*pointee_record, conv_ctx),
           .pointee = std::move(pointee),
       };
     }
@@ -2448,6 +3006,18 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
     return absl::InvalidArgumentError(
         absl::Substitute("unexpected type kind $0 for value parameter $1",
                          static_cast<int>(ir_param.type.kind), name));
+  }
+  if (ir_param.type.kind == ir::TypeKind::kStruct) {
+    if (const clang::ASTContext* ast_ctx = GetASTContext(source);
+        ast_ctx != nullptr) {
+      std::string reason;
+      if (!IsDeeplyTriviallyCopyableType(*ast_ctx, type, conv_ctx, &reason,
+                                         /*in_array=*/true)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "$0 $1 has unsupported value type: $2",
+            is_return_value ? "return value" : "argument", name, reason));
+      }
+    }
   }
   ir_param.payload = ir::ScalarParam{};
   return ir_param;

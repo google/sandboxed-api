@@ -1340,22 +1340,35 @@ std::string RelativeStructMemberPath(absl::string_view param_name,
 }
 
 // Converts a relative struct member path into a collision-free C++ identifier
-// suffix. Single-level member names (without '.') pass through unchanged;
-// nested paths escape '_' as "__" and '.' as "_d_" so "a.b" ("a_d_b") cannot
-// collide with sibling "a_b" ("a__b").
+// suffix. Plain single-level identifiers (`[A-Za-z0-9_]*`) pass through
+// unchanged; structured paths (nested `.`, base-qualified `::`, or template
+// specialization arguments `<...>`) use a prefix-free encoding: `_` -> `"__"`,
+// `.` -> `"_d_"`, `:` -> `"_c_"`, and any other non-alphanumeric byte ->
+// `"_x<2-lowercase-hex>_"`. Because every input `_` is doubled, the character
+// following a leading `_` (`_`, `d`, `c`, or `x`) uniquely identifies each
+// codeword.
 std::string SanitizeIdentifierSuffix(absl::string_view s) {
-  if (!absl::StrContains(s, '.')) {
+  const bool is_plain_identifier = std::all_of(s.begin(), s.end(), [](char ch) {
+    const auto c = static_cast<unsigned char>(ch);
+    return absl::ascii_isalnum(c) || c == '_';
+  });
+  if (is_plain_identifier) {
     return std::string(s);
   }
   std::string out;
-  out.reserve(s.size() + 4);
-  for (char c : s) {
+  out.reserve(s.size() + 8);
+  for (char ch : s) {
+    const auto c = static_cast<unsigned char>(ch);
     if (c == '_') {
       out.append("__");
     } else if (c == '.') {
       out.append("_d_");
+    } else if (c == ':') {
+      out.append("_c_");
+    } else if (absl::ascii_isalnum(c)) {
+      out.push_back(ch);
     } else {
-      out.push_back(c);
+      absl::StrAppendFormat(&out, "_x%02x_", c);
     }
   }
   return out;
@@ -1441,11 +1454,16 @@ std::string EmitStructMemberSyncsPreCall(
         },
         sync.bounds);
 
+    // An `out_ptr` member buffer of structs with `SANDBOX_OPAQUE_PTR` fields
+    // starts zeroed in the sandbox, like an `out_ptr` buffer argument: the
+    // zeroed host buffer goes in.
+    const bool zero_fill_out =
+        sync.direction == PointerDir::kOut && sync.has_sandbox_opaque_fields;
     std::string copy_code;
     if (sync.direction == PointerDir::kIn ||
-        sync.direction == PointerDir::kInOut) {
+        sync.direction == PointerDir::kInOut || zero_fill_out) {
       copy_code = absl::Substitute(
-          R"(sandbox->Check(
+          R"($2sandbox->Check(
      sandbox->rpc_channel()
          ->CopyToSandbox(
              reinterpret_cast<uintptr_t>(sapi_sb_copy_$0),
@@ -1453,7 +1471,12 @@ std::string EmitStructMemberSyncsPreCall(
                             sapi_member_size_$0))
          .status());
 )",
-          suffix, host_ptr_expr);
+          suffix, host_ptr_expr,
+          zero_fill_out
+              ? absl::Substitute("memset(reinterpret_cast<char*>($0), "
+                                 "0, sapi_member_size_$1);\n    ",
+                                 host_ptr_expr, suffix)
+              : "");
     }
 
     std::string update_host_to_sb_ptr_code = absl::Substitute(
@@ -1493,10 +1516,10 @@ $6  if ($1 != nullptr && $2 != nullptr) {
                                 param.name, cb_field.member_name,
                                 RegisterCallbackName(cb_field.typedef_name));
     }
-  } else if (std::any_of(sync_param.members.begin(), sync_param.members.end(),
-                         [](const ir::StructMemberSync& s) {
-                           return s.direction != PointerDir::kSandboxOpaque;
-                         })) {
+  } else {
+    // An `out_ptr` struct with callback fields always uses `PtrBoth()`. Zero
+    // the fields, so that default member initializers of the staging copy
+    // cannot send host function addresses to the sandboxee.
     for (const auto& cb_field : sync_param.callbacks) {
       absl::SubstituteAndAppend(&ret,
                                 R"(  if ($0 != nullptr) {
@@ -2186,13 +2209,34 @@ $3        sapi_host_$0 = reinterpret_cast<$1>(sapi_arr_$0->GetData());
               std::string size_expr = absl::Substitute("sizeof(*$0)", p_name);
               std::string maybe_transfer_from =
                   sync.direction == PointerDir::kOut
-                      ? ""
+                      ? absl::Substitute(
+                            "        if (sapi_arr_$0->GetSize() > 0) {\n"
+                            "          memset(sapi_arr_$0->GetData(), 0, "
+                            "sapi_arr_$0->GetSize());\n"
+                            "        }\n",
+                            p_name)
                       : absl::Substitute(
                             "        "
                             "sandbox->Check(sandbox->"
                             "TransferFromSandboxee(&sapi_arr_$0."
                             "value()));\n",
                             p_name);
+              std::string pre_scrub;
+              if (sync.direction != PointerDir::kOut) {
+                const bool pointee_is_const =
+                    p.type.pointee != nullptr && p.type.pointee->is_const;
+                std::string host_struct_ptr =
+                    pointee_is_const
+                        ? absl::Substitute(
+                              "const_cast<$0*>(sapi_host_$1)",
+                              p.type.unqualified_pointee_type_name(), p_name)
+                        : absl::StrCat("sapi_host_", p_name);
+                for (const std::string& path : sync.unsynced_pointer_paths) {
+                  absl::SubstituteAndAppend(&pre_scrub,
+                                            "        $0->$1 = nullptr;\n",
+                                            host_struct_ptr, path);
+                }
+              }
               pre_call_blocks.push_back(absl::Substitute(
                   R"(      $1 sapi_host_$0 = nullptr;
       std::optional<sapi::v::Array<char>> sapi_arr_$0;
@@ -2201,17 +2245,23 @@ $3        sapi_host_$0 = reinterpret_cast<$1>(sapi_arr_$0->GetData());
         sapi_arr_$0->SetRemote(
             const_cast<void*>(reinterpret_cast<const void*>($0)));
 $3        sapi_host_$0 = reinterpret_cast<$1>(sapi_arr_$0->GetData());
-      })",
-                  p_name, p_type, size_expr, maybe_transfer_from));
+$4      })",
+                  p_name, p_type, size_expr, maybe_transfer_from, pre_scrub));
               if (sync.direction == PointerDir::kOut ||
                   sync.direction == PointerDir::kInOut) {
+                std::string post_scrub;
+                for (const std::string& path : sync.unsynced_pointer_paths) {
+                  absl::SubstituteAndAppend(
+                      &post_scrub, "        sapi_host_$0->$1 = nullptr;\n",
+                      p_name, path);
+                }
                 absl::SubstituteAndAppend(
                     &param_sync_post_call,
                     R"(      if (sapi_arr_$0.has_value()) {
-        sandbox->Check(sandbox->TransferToSandboxee(&sapi_arr_$0.value()));
+$1        sandbox->Check(sandbox->TransferToSandboxee(&sapi_arr_$0.value()));
       }
 )",
-                    p_name);
+                    p_name, post_scrub);
               }
             },
             [&](const auto& inner) {
@@ -3008,11 +3058,21 @@ void EmitShadowPointerElement(const ir::Parameter& inner_param,
     };
     std::string cap_expr =
         GetParamCapacityAsBytesExpr(synthetic_param, *inner_buf);
+    // An `out_ptr` buffer of structs with `SANDBOX_OPAQUE_PTR` fields starts
+    // zeroed in the sandbox, like an `out_ptr` buffer argument: the zeroed
+    // host buffer goes in.
+    const bool zero_fill_out = inner_buf->direction == PointerDir::kOut &&
+                               inner_buf->has_sandbox_opaque_fields;
     std::string transfer_in;
-    if (inner_param.IsInput()) {
+    if (inner_param.IsInput() || zero_fill_out) {
       transfer_in = absl::Substitute(
-          "$0  sandbox->Check(sandbox->TransferToSandboxee(sapi_arr.get()));\n",
-          indent);
+          "$1$0  "
+          "sandbox->Check(sandbox->TransferToSandboxee(sapi_arr.get()));\n",
+          indent,
+          zero_fill_out ? absl::Substitute("$0  memset(sapi_arr->GetData(), 0, "
+                                           "sapi_arr->GetSize());\n",
+                                           indent)
+                        : "");
     }
     std::string record_out;
     if (inner_param.IsOutput()) {
@@ -3463,6 +3523,11 @@ void EmitNullTerminatedStructSyncParam(const ir::Parameter& param,
       "  for (size_t sapi_i = 0; sapi_i < sapi_count_$0; ++sapi_i) {\n"
       "    sapi_structs_$0[sapi_i] = $0[sapi_i];\n",
       param.name, struct_type);
+  for (const std::string& path : sync.unsynced_pointer_paths) {
+    absl::SubstituteAndAppend(&pre_call,
+                              "    sapi_structs_$0[sapi_i].$1 = nullptr;\n",
+                              param.name, path);
+  }
 
   std::string top_arrow = absl::StrCat(param.name, "->");
   for (const auto& s : sync.members) {
@@ -3540,9 +3605,15 @@ void EmitNullTerminatedStructSyncParam(const ir::Parameter& param,
         RegisterCallbackName(cb_field.typedef_name));
   }
 
+  // `std::vector` value-initializes the trailing zero sentinel, which runs
+  // default member initializers of C++ structs. Thus, set all of its bytes to
+  // zero: it then cannot carry host pointers to the sandboxee, and it still
+  // ends the array.
   absl::SubstituteAndAppend(
       &pre_call,
       "  }\n"
+      "  memset(static_cast<void*>(&sapi_structs_$0[sapi_count_$0]), 0, "
+      "sizeof($1));\n"
       "  sapi::v::Array<char> sapi_tmp_$0(\n"
       "      reinterpret_cast<char*>(sapi_structs_$0.data()),\n"
       "      sandbox->CheckedMultiply(sizeof($1), sapi_count_$0 + 1));\n",
@@ -3678,16 +3749,22 @@ void EmitSizedStructSyncParam(const ir::Parameter& param,
   bool has_pre_alloc_members = false;
   bool has_non_retained_pre_alloc_members = false;
   bool has_malloc_members = false;
+  bool has_sandbox_opaque_members = sync.has_sandbox_opaque_fields;
   for (const auto& s : sync.members) {
     if (std::holds_alternative<ir::lifetime::Malloc>(s.lifetime)) {
       has_malloc_members = true;
-    } else if (s.direction != PointerDir::kSandboxOpaque) {
+    } else if (s.direction == PointerDir::kSandboxOpaque) {
+      has_sandbox_opaque_members = true;
+    } else {
       has_pre_alloc_members = true;
       if (!s.context_bound.retain_and_bind.has_value()) {
         has_non_retained_pre_alloc_members = true;
       }
     }
   }
+  const bool has_pre_init_members =
+      has_pre_alloc_members || has_malloc_members || !sync.callbacks.empty() ||
+      has_sandbox_opaque_members;
   if (has_non_retained_pre_alloc_members) {
     absl::SubstituteAndAppend(
         &pre_call,
@@ -3728,6 +3805,17 @@ void EmitSizedStructSyncParam(const ir::Parameter& param,
       "  std::vector<$2> sapi_structs_$0(std::max<size_t>(sapi_count_$0, "
       "1));\n",
       param.name, count_expr, struct_type);
+  // As for single structs, zero the bytes of value-initialized `out_ptr`
+  // elements that go to the sandboxee, so that C++ default member initializers
+  // do not send host values.
+  if (sync.direction == PointerDir::kOut && !has_pre_alloc_members &&
+      has_pre_init_members) {
+    absl::SubstituteAndAppend(
+        &pre_call,
+        "  memset(static_cast<void*>(sapi_structs_$0.data()), 0,\n"
+        "         sapi_structs_$0.size() * sizeof($1));\n",
+        param.name, struct_type);
+  }
   for (const auto& s : sync.members) {
     absl::string_view nested_prefix = s.parent_prefix;
     absl::ConsumePrefix(&nested_prefix, top_arrow);
@@ -3763,6 +3851,22 @@ void EmitSizedStructSyncParam(const ir::Parameter& param,
   if (sync.direction != PointerDir::kOut || has_pre_alloc_members) {
     absl::SubstituteAndAppend(
         &pre_call, "    sapi_structs_$0[sapi_i] = $0[sapi_i];\n", param.name);
+  }
+  if (sync.direction != PointerDir::kOut || has_pre_init_members) {
+    for (const std::string& path : sync.unsynced_pointer_paths) {
+      absl::SubstituteAndAppend(&pre_call,
+                                "    sapi_structs_$0[sapi_i].$1 = nullptr;\n",
+                                param.name, path);
+    }
+  }
+  // An `out_ptr` element copied for caller-allocated member buffers does not
+  // send the caller values of its `SANDBOX_OPAQUE_PTR` fields.
+  if (sync.direction == PointerDir::kOut && has_pre_alloc_members) {
+    for (const std::string& path : sync.sandbox_opaque_paths) {
+      absl::SubstituteAndAppend(&pre_call,
+                                "    sapi_structs_$0[sapi_i].$1 = {};\n",
+                                param.name, path);
+    }
   }
 
   for (const auto& s : sync.members) {
@@ -3830,11 +3934,21 @@ void EmitSizedStructSyncParam(const ir::Parameter& param,
         },
         s.bounds);
 
+    // An `out_ptr` member buffer of structs with `SANDBOX_OPAQUE_PTR` fields
+    // starts zeroed in the sandbox: the zeroed host buffer goes in. `$0` is the
+    // member access operator for `sapi_arr`, and `$1` its address.
+    const bool zero_fill_out =
+        s.direction == PointerDir::kOut && s.has_sandbox_opaque_fields;
+    const std::string transfer_in_fmt = absl::StrCat(
+        zero_fill_out
+            ? "      memset(sapi_arr$0GetData(), 0, sapi_arr$0GetSize());\n"
+            : "",
+        "      sandbox->Check(sandbox->TransferToSandboxee($1));\n");
+    const bool copy_in = s.direction != PointerDir::kOut || zero_fill_out;
     if (s.context_bound.retain_and_bind.has_value()) {
       std::string transfer_in;
-      if (s.direction == PointerDir::kIn || s.direction == PointerDir::kInOut) {
-        transfer_in =
-            "      sandbox->Check(sandbox->TransferToSandboxee(&sapi_arr));\n";
+      if (copy_in) {
+        transfer_in = absl::Substitute(transfer_in_fmt, ".", "&sapi_arr");
       }
       absl::SubstituteAndAppend(
           &pre_call,
@@ -3855,10 +3969,8 @@ void EmitSizedStructSyncParam(const ir::Parameter& param,
           suffix, ctx_init);
     } else {
       std::string transfer_in;
-      if (s.direction == PointerDir::kIn || s.direction == PointerDir::kInOut) {
-        transfer_in =
-            "      "
-            "sandbox->Check(sandbox->TransferToSandboxee(sapi_arr.get()));\n";
+      if (copy_in) {
+        transfer_in = absl::Substitute(transfer_in_fmt, "->", "sapi_arr.get()");
       }
       std::string record_remote;
       if (needs_post_remote_tracking(s)) {
@@ -3917,8 +4029,6 @@ void EmitSizedStructSyncParam(const ir::Parameter& param,
       "      reinterpret_cast<char*>(sapi_structs_$0.data()),\n"
       "      sandbox->CheckedMultiply(sizeof($1), sapi_count_$0));\n",
       param.name, struct_type);
-  bool has_pre_init_members =
-      has_pre_alloc_members || has_malloc_members || !sync.callbacks.empty();
   std::string ptr_access =
       (sync.direction == PointerDir::kIn)
           ? "PtrBefore()"
@@ -4084,6 +4194,21 @@ void EmitSizedStructSyncParam(const ir::Parameter& param,
         }
       }
     }
+    for (const std::string& path : sync.unsynced_pointer_paths) {
+      if (sync.direction == PointerDir::kInOut) {
+        std::string suffix = SanitizeIdentifierSuffix(path);
+        absl::SubstituteAndAppend(
+            &save_ptrs,
+            "    const auto sapi_unsynced_ptr_$0 = $1[sapi_i].$2;\n", suffix,
+            param.name, path);
+        absl::SubstituteAndAppend(&restore_ptrs,
+                                  "    $0[sapi_i].$1 = sapi_unsynced_ptr_$2;\n",
+                                  param.name, path, suffix);
+      } else if (sync.direction == PointerDir::kOut) {
+        absl::SubstituteAndAppend(
+            &restore_ptrs, "    $0[sapi_i].$1 = nullptr;\n", param.name, path);
+      }
+    }
     for (const auto& cb_field : sync.callbacks) {
       absl::SubstituteAndAppend(
           &restore_ptrs,
@@ -4127,18 +4252,24 @@ void EmitStructSyncParam(const ir::Parameter& param,
   std::string struct_type = param.type.unqualified_pointee_type_name();
   bool has_pre_alloc_members = false;
   bool has_malloc_members = false;
+  bool has_sandbox_opaque_members = sync.has_sandbox_opaque_fields;
   for (const auto& s : sync.members) {
     if (std::holds_alternative<ir::lifetime::Malloc>(s.lifetime)) {
       has_malloc_members = true;
-    } else if (s.direction != PointerDir::kSandboxOpaque) {
+    } else if (s.direction == PointerDir::kSandboxOpaque) {
+      has_sandbox_opaque_members = true;
+    } else {
       has_pre_alloc_members = true;
     }
   }
+  const bool has_pre_init_members =
+      has_pre_alloc_members || has_malloc_members || !sync.callbacks.empty() ||
+      has_sandbox_opaque_members;
   // When `param` is `out_ptr` without caller-allocated member buffers,
   // zero-initialize `sapi_tmp_<param>` rather than copying caller garbage into
   // `lifetime_malloc` pointer slots, and use `PtrBoth()` whenever
-  // `has_malloc_members` holds so an early-error return in the sandboxee reads
-  // back nullptr instead of uninitialized sandbox memory.
+  // `has_pre_init_members` holds so an early-error return in the sandboxee
+  // reads back nullptr instead of uninitialized sandbox memory.
   std::string init_expr =
       (param.direction() == PointerDir::kOut && !has_pre_alloc_members)
           ? absl::Substitute("($0){}", struct_type)
@@ -4147,20 +4278,55 @@ void EmitStructSyncParam(const ir::Parameter& param,
   absl::StrAppend(&pre_call,
                   absl::Substitute("  sapi::v::Struct<$0> sapi_tmp_$1($2);\n",
                                    struct_type, param.name, init_expr));
+  const bool is_out = param.direction() == PointerDir::kOut;
+  // `(T){}` runs the default member initializers of a C++ record. When the
+  // zero-initialized staging object goes to the sandboxee (`PtrBoth()`), zero
+  // its bytes instead, so that no host value reaches the sandboxee.
+  if (is_out && !has_pre_alloc_members && has_pre_init_members) {
+    absl::SubstituteAndAppend(
+        &pre_call,
+        "  memset(static_cast<void*>(sapi_tmp_$0.mutable_data()), 0, "
+        "sizeof($1));\n",
+        param.name, struct_type);
+  }
+  if (!sync.unsynced_pointer_paths.empty() &&
+      (param.direction() != PointerDir::kOut || has_pre_init_members)) {
+    absl::SubstituteAndAppend(&pre_call, "  if ($0 != nullptr) {\n",
+                              param.name);
+    for (const std::string& path : sync.unsynced_pointer_paths) {
+      absl::SubstituteAndAppend(
+          &pre_call, "    sapi_tmp_$0.mutable_data()->$1 = nullptr;\n",
+          param.name, path);
+    }
+    absl::StrAppend(&pre_call, "  }\n");
+  }
+  // An `out_ptr` struct with caller-allocated member buffers starts as a copy
+  // of the caller's struct. The caller values of its `SANDBOX_OPAQUE_PTR`
+  // fields are not inputs, so zero them before they reach the sandboxee.
+  if (is_out && has_pre_alloc_members && !sync.sandbox_opaque_paths.empty()) {
+    absl::SubstituteAndAppend(&pre_call, "  if ($0 != nullptr) {\n",
+                              param.name);
+    for (const std::string& path : sync.sandbox_opaque_paths) {
+      absl::SubstituteAndAppend(&pre_call,
+                                "    sapi_tmp_$0.mutable_data()->$1 = {};\n",
+                                param.name, path);
+    }
+    absl::StrAppend(&pre_call, "  }\n");
+  }
   if (!sync.members.empty() || !sync.callbacks.empty()) {
     absl::StrAppend(&pre_call, EmitStructMemberSyncsPreCall(param, sync));
   }
   std::string ptr_access =
       (param.direction() == PointerDir::kIn)
           ? "PtrBefore()"
-          : ((param.direction() == PointerDir::kOut && !has_pre_alloc_members &&
-              !has_malloc_members)
+          : ((param.direction() == PointerDir::kOut && !has_pre_init_members)
                  ? "PtrAfter()"
                  : "PtrBoth()");
   absl::StrAppend(&call_args,
                   absl::Substitute("$0 == nullptr ? nullptr : sapi_tmp_$0.$1",
                                    param.name, ptr_access));
-  if (!sync.members.empty() || !sync.callbacks.empty()) {
+  if (!sync.members.empty() || !sync.callbacks.empty() ||
+      !sync.unsynced_pointer_paths.empty()) {
     std::string save_ptrs;
     std::string restore_ptrs;
     for (const auto& s : sync.members) {
@@ -4192,6 +4358,21 @@ void EmitStructSyncParam(const ir::Parameter& param,
           param.name, cb_field.member_name,
           BindThunkName(cb_field.typedef_name));
     }
+    for (const std::string& path : sync.unsynced_pointer_paths) {
+      if (param.direction() == PointerDir::kInOut) {
+        std::string suffix =
+            absl::StrCat(param.name, "_", SanitizeIdentifierSuffix(path));
+        absl::SubstituteAndAppend(
+            &save_ptrs, "    const auto sapi_unsynced_ptr_$0 = $1->$2;\n",
+            suffix, param.name, path);
+        absl::SubstituteAndAppend(&restore_ptrs,
+                                  "    $0->$1 = sapi_unsynced_ptr_$2;\n",
+                                  param.name, path, suffix);
+      } else if (param.direction() == PointerDir::kOut) {
+        absl::SubstituteAndAppend(&restore_ptrs, "    $0->$1 = nullptr;\n",
+                                  param.name, path);
+      }
+    }
     if (param.direction() != PointerDir::kIn && !param.type.is_const &&
         !(param.type.pointee && param.type.pointee->is_const)) {
       absl::SubstituteAndAppend(
@@ -4208,7 +4389,9 @@ void EmitStructSyncParam(const ir::Parameter& param,
           "  }\n",
           param.name, save_ptrs, restore_ptrs);
     }
-    absl::StrAppend(&post_call, EmitStructMemberSyncsPostCall(param, sync));
+    if (!sync.members.empty()) {
+      absl::StrAppend(&post_call, EmitStructMemberSyncsPostCall(param, sync));
+    }
   } else if (param.direction() == PointerDir::kOut ||
              param.direction() == PointerDir::kInOut) {
     absl::StrAppend(&post_call,
@@ -4399,6 +4582,12 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
               }
               return;
             }
+            // An `out_ptr` struct buffer with `SANDBOX_OPAQUE_PTR` fields
+            // starts zeroed in the sandbox. Thus, an early return of the
+            // sandboxee gives null opaque pointers to the host instead of
+            // uninitialized sandbox memory.
+            const bool zero_fill_out = param.direction() == PointerDir::kOut &&
+                                       buf.has_sandbox_opaque_fields;
             if (buf.context_bound.copy_from_and_bind.has_value()) {
               std::string pointee_type =
                   param.type.unqualified_pointee_type_name();
@@ -4430,9 +4619,9 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
               // Single unannotated struct pointers (`Singleton`) use
               // `sapi::v::Struct<T>`, which owns a stack-allocated `T`
               // value (`sapi_tmp_<param>.data()`) initialized from
-              // `*<param>` (or `{}` when `<param> == nullptr`) and writes
-              // back `*<param> = sapi_tmp_<param>.data()` on
-              // `kOut`/`kInOut`.
+              // `*<param>` (or `{}` when `<param> == nullptr` or
+              // `zero_fill_out` holds) and writes back
+              // `*<param> = sapi_tmp_<param>.data()` on `kOut`/`kInOut`.
               //
               // All explicitly sized or retained struct buffers
               // (`ElemCount`, `ByteCount`, `SizedByBinding`,
@@ -4446,14 +4635,27 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
               absl::StrAppend(
                   &pre_call,
                   absl::Substitute(
-                      "  sapi::v::Struct<$0> sapi_tmp_$1($1 != nullptr ? "
-                      "*$1 : ($0){});\n",
+                      zero_fill_out
+                          ? "  sapi::v::Struct<$0> sapi_tmp_$1(($0){});\n"
+                          : "  sapi::v::Struct<$0> sapi_tmp_$1($1 != nullptr ? "
+                            "*$1 : ($0){});\n",
                       struct_type, param.name));
+              // `(T){}` runs the default member initializers of a C++
+              // record, so zero the bytes that go to the sandboxee.
+              if (zero_fill_out) {
+                absl::SubstituteAndAppend(
+                    &pre_call,
+                    "  memset(static_cast<void*>(sapi_tmp_$0.mutable_data()), "
+                    "0, sizeof($1));\n",
+                    param.name, struct_type);
+              }
               std::string ptr_access =
                   (param.direction() == PointerDir::kIn)
                       ? "PtrBefore()"
-                      : ((param.direction() == PointerDir::kOut) ? "PtrAfter()"
-                                                                 : "PtrBoth()");
+                      : ((param.direction() == PointerDir::kOut &&
+                          !zero_fill_out)
+                             ? "PtrAfter()"
+                             : "PtrBoth()");
               absl::StrAppend(
                   &call_args,
                   absl::Substitute("$0 == nullptr ? nullptr : sapi_tmp_$0.$1",
@@ -4485,9 +4687,20 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
                     "    sapi_tmp_$0 = sapi::v::RemotePtr(sapi_sb_ptr);\n"
                     "  }\n",
                     param.name, cap_expr);
+                // For `zero_fill_out`, zero the full capacity and copy all of
+                // it in: the outparam size is not set before the call.
+                if (zero_fill_out) {
+                  absl::SubstituteAndAppend(
+                      &pre_call,
+                      "  if ($0 != nullptr && sapi_cap_$0 > 0) {\n"
+                      "    memset(reinterpret_cast<char*>($0), 0,\n"
+                      "           sapi_cap_$0);\n"
+                      "  }\n",
+                      param.name);
+                }
                 if (param.direction() == PointerDir::kIn ||
-                    param.direction() == PointerDir::kInOut) {
-                  if (is_deref_outparam) {
+                    param.direction() == PointerDir::kInOut || zero_fill_out) {
+                  if (is_deref_outparam && !zero_fill_out) {
                     absl::SubstituteAndAppend(
                         &pre_call,
                         "  if ($0 != nullptr) {\n"
@@ -4626,6 +4839,20 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
                             "$1)).status());\n"
                             "  }\n",
                             param.name, size_expr));
+                  } else if (zero_fill_out) {
+                    // Zero the full capacity: the outparam size is not set
+                    // before the call.
+                    absl::SubstituteAndAppend(
+                        &pre_call,
+                        R"(  if ($0 != nullptr && sapi_tmp_$0.GetSize() > 0) {
+    memset(reinterpret_cast<char*>($0), 0, sapi_tmp_$0.GetSize());
+    sandbox->Check(sandbox->rpc_channel()->CopyToSandbox(
+        reinterpret_cast<uintptr_t>(sapi_tmp_$0.GetRemote()),
+        absl::MakeSpan(reinterpret_cast<const char*>($0),
+                       sapi_tmp_$0.GetSize())).status());
+  }
+)",
+                        param.name);
                   }
                   absl::StrAppend(
                       &call_args,
@@ -4674,11 +4901,22 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
                       std::holds_alternative<ir::bounds::Singleton>(
                           buf.bounds) &&
                       param.type.is_pointee_arithmetic();
+                  if (zero_fill_out) {
+                    // `PtrBoth()` below then copies the zeroed host buffer
+                    // to the sandbox.
+                    absl::SubstituteAndAppend(
+                        &pre_call,
+                        "  if ($0 != nullptr) {\n"
+                        "    memset(reinterpret_cast<char*>($0), 0, "
+                        "sapi_tmp_$0.GetSize());\n"
+                        "  }\n",
+                        param.name);
+                  }
                   std::string ptr_access =
                       (param.direction() == PointerDir::kIn)
                           ? "PtrBefore()"
                           : ((param.direction() == PointerDir::kOut &&
-                              !sync_out_as_inout)
+                              !sync_out_as_inout && !zero_fill_out)
                                  ? "PtrAfter()"
                                  : "PtrBoth()");
                   absl::StrAppend(
@@ -4828,13 +5066,17 @@ absl::flat_hash_set<std::string> GatherHostIncludes(
                                 host_includes.insert("<cstring>");
                               }
                             },
+                            [&](const ir::StructSyncParam& cb_sync) {
+                              if (cb_sync.direction == PointerDir::kOut) {
+                                host_includes.insert("<cstring>");
+                              }
+                            },
                             [&](const auto& p) {
                               using T = std::decay_t<decltype(p)>;
                               static_assert(
                                   IsOneOf<T, ir::VoidParam, ir::ScalarParam,
                                           ir::CppStringParam,
                                           ir::OpaquePointerParam,
-                                          ir::StructSyncParam,
                                           ir::CallbackParam,
                                           ir::SandboxeeCallbackParam>,
                                   "Unhandled callback parameter payload type "

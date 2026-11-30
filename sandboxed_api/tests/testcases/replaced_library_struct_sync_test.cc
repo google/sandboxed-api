@@ -63,7 +63,39 @@ TEST(StructSyncTest, RepeatStream) {
   EXPECT_TRUE(stream.did_truncate_out);
   EXPECT_EQ(stream.count->count, 2);
 
+  const char* saved_trunc_msg = stream.trunc_error_msg;
   ClearStream(&stream);
+  EXPECT_EQ(stream.prev_count, nullptr);
+  EXPECT_FALSE(stream.did_truncate_out);
+  EXPECT_EQ(stream.input, input);
+  EXPECT_EQ(stream.output, output2);
+  EXPECT_EQ(stream.trunc_error_msg, saved_trunc_msg);
+  EXPECT_EQ(stream.count, &count);
+}
+
+TEST(StructSyncTest, ShallowOutStructSyncZerosUnsyncedHostPointers) {
+  uint8_t dummy_in = 1;
+  uint8_t dummy_out = 2;
+  Count dummy_count = {7};
+  InOutStream stream;
+  stream.input = &dummy_in;
+  stream.in_size = 99;
+  stream.output = &dummy_out;
+  stream.out_size = 99;
+  stream.trunc_error_msg = "stale";
+  stream.did_truncate_out = true;
+  stream.count = &dummy_count;
+  stream.prev_count = nullptr;
+
+  InitShallowStreamDefaults(&stream);
+  EXPECT_EQ(stream.in_size, 0);
+  EXPECT_EQ(stream.out_size, 64);
+  EXPECT_FALSE(stream.did_truncate_out);
+  EXPECT_EQ(stream.input, nullptr);
+  EXPECT_EQ(stream.output, nullptr);
+  EXPECT_EQ(stream.trunc_error_msg, nullptr);
+  EXPECT_EQ(stream.count, nullptr);
+  EXPECT_EQ(stream.prev_count, nullptr);
 }
 
 TEST(StructSyncTest, CreateImage) {
@@ -132,6 +164,27 @@ TEST(StructSyncTest, CallbackFieldNull) {
   memset(&holder, 0, sizeof(holder));
 
   EXPECT_EQ(ApplyCallbackHolder(&holder, 5), -1);
+}
+
+// The caller value of the opaque `handle` of an output struct with a
+// caller-allocated buffer does not reach the sandboxee. Thus, a callee that
+// returns early gives back a null handle under the sandbox.
+TEST(StructSyncTest, OutStructWithCallerBufferZeroesOpaqueField) {
+  uint8_t buf[4] = {};
+  void* const stale_handle = reinterpret_cast<void*>(0x1234);
+  OutReader reader = {.buf = buf, .len = sizeof(buf), .handle = stale_handle};
+  const bool sandboxed = FillOutReader(&reader, /*fail=*/1) !=
+                         reinterpret_cast<uintptr_t>(&reader);
+  EXPECT_EQ(reader.buf, buf);
+  EXPECT_EQ(reader.len, sizeof(buf));
+  EXPECT_EQ(reader.handle, sandboxed ? nullptr : stale_handle);
+
+  FillOutReader(&reader, /*fail=*/0);
+  EXPECT_EQ(reader.buf, buf);
+  EXPECT_EQ(buf[0], 1);
+  EXPECT_EQ(buf[3], 4);
+  EXPECT_NE(reader.handle, nullptr);
+  EXPECT_NE(reader.handle, stale_handle);
 }
 
 }  // namespace

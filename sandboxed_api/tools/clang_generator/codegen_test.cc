@@ -2345,6 +2345,631 @@ TEST(EmitHostSrcTest,
 }
 
 TEST(EmitHostSrcTest,
+     StructSyncUnsyncedPointerPathsScrubPreCallAndRestoreOrZeroPostCall) {
+  auto make_param = [](absl::string_view name, PointerDir dir) {
+    return ir::Parameter{
+        .name = std::string(name),
+        .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                       .canonical_name = "StreamState"}),
+        .payload =
+            ir::StructSyncParam{
+                .direction = dir,
+                .unsynced_pointer_paths = {"raw_ptr", "nested.fn_ptr"},
+                .is_shallow = true,
+            },
+    };
+  };
+
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "process_streams",
+      .parameters =
+          {
+              make_param("in_s", PointerDir::kIn),
+              make_param("inout_s", PointerDir::kInOut),
+              make_param("out_s", PointerDir::kOut),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          // kIn scrubs staging copy pre-call.
+          HasSubstr("sapi_tmp_in_s.mutable_data()->raw_ptr = nullptr;"),
+          HasSubstr("sapi_tmp_in_s.mutable_data()->nested.fn_ptr = nullptr;"),
+          // kInOut scrubs staging copy pre-call and saves + restores host ptrs.
+          HasSubstr("sapi_tmp_inout_s.mutable_data()->raw_ptr = nullptr;"),
+          HasSubstr(
+              "sapi_tmp_inout_s.mutable_data()->nested.fn_ptr = nullptr;"),
+          HasSubstr("const auto sapi_unsynced_ptr_inout_s_raw_ptr = "
+                    "inout_s->raw_ptr;"),
+          ContainsRegex(
+              R"(const auto sapi_unsynced_ptr_inout_s_nested_d_fn__ptr =\s*inout_s->nested\.fn_ptr;)"),
+          HasSubstr("inout_s->raw_ptr = sapi_unsynced_ptr_inout_s_raw_ptr;"),
+          HasSubstr("inout_s->nested.fn_ptr = "
+                    "sapi_unsynced_ptr_inout_s_nested_d_fn__ptr;"),
+          // kOut clears host pointer fields after copying struct bytes out.
+          HasSubstr("*out_s = sapi_tmp_out_s.data();"),
+          HasSubstr("out_s->raw_ptr = nullptr;"),
+          HasSubstr("out_s->nested.fn_ptr = nullptr;")));
+}
+
+TEST(EmitHostSrcTest,
+     SizedStructSyncArrayScrubsAndRestoresUnsyncedPointerPaths) {
+  ir::Parameter arr_param{
+      .name = "items",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "StreamState"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kInOut,
+              .unsynced_pointer_paths = {"raw_ptr"},
+              .is_shallow = true,
+              .array_bounds = ElemCount("count"),
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "update_items",
+      .parameters = {std::move(arr_param), ScalarArg("count", "size_t")},
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          HasSubstr("sapi_structs_items[sapi_i].raw_ptr = nullptr;"),
+          HasSubstr(
+              "const auto sapi_unsynced_ptr_raw_ptr = items[sapi_i].raw_ptr;"),
+          HasSubstr("items[sapi_i].raw_ptr = sapi_unsynced_ptr_raw_ptr;")));
+}
+
+TEST(EmitHostSrcTest,
+     OutStructAndArrayWithPreInitMembersScrubUnsyncedPointersPreCall) {
+  ir::Parameter out_single{
+      .name = "out_s",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "StreamState"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kOut,
+              .members =
+                  {
+                      ir::StructMemberSync{
+                          .member_name = "buf",
+                          .parent_prefix = "out_s->",
+                          .direction = PointerDir::kOut,
+                          .bounds =
+                              ir::bounds::ByteCount{.size_expr = "out_s->len"},
+                          .lifetime = ir::lifetime::Malloc{},
+                      },
+                  },
+              .unsynced_pointer_paths = {"raw_ptr"},
+          },
+  };
+  ir::Parameter out_array{
+      .name = "out_arr",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "StreamState"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kOut,
+              .members =
+                  {
+                      ir::StructMemberSync{
+                          .member_name = "handle",
+                          .parent_prefix = "out_arr->",
+                          .direction = PointerDir::kSandboxOpaque,
+                      },
+                  },
+              .unsynced_pointer_paths = {"raw_ptr"},
+              .array_bounds = ElemCount("count"),
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "produce_streams",
+      .parameters = {std::move(out_single), std::move(out_array),
+                     ScalarArg("count", "size_t")},
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          // Single `kOut` struct with `PtrBoth()` scrubs default-initialized
+          // unsynced pointers without reading caller's uninitialized `*out_s`.
+          HasSubstr("sapi::v::Struct<StreamState> sapi_tmp_out_s("
+                    "(StreamState){});"),
+          HasSubstr("sapi_tmp_out_s.mutable_data()->raw_ptr = nullptr;"),
+          HasSubstr("sapi_tmp_out_s.PtrBoth()"),
+          HasSubstr("out_s->raw_ptr = nullptr;"),
+          // Sized `kOut` struct array with `PtrBoth()` scrubs default-init
+          // unsynced pointers without copying caller's `out_arr[sapi_i]`.
+          Not(HasSubstr("sapi_structs_out_arr[sapi_i] = out_arr[sapi_i];")),
+          HasSubstr("sapi_structs_out_arr[sapi_i].raw_ptr = nullptr;"),
+          HasSubstr("sapi_tmp_out_arr.PtrBoth()"),
+          HasSubstr("out_arr[sapi_i].raw_ptr = nullptr;")));
+}
+
+TEST(EmitHostSrcTest, StructSyncScrubsInheritedPointersThroughQualifiedPaths) {
+  ir::Parameter derived{
+      .name = "d",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "Derived"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kInOut,
+              .unsynced_pointer_paths = {"::ns::Base::ptr"},
+              .is_shallow = true,
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "update_derived",
+      .parameters = {std::move(derived)},
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          HasSubstr("sapi_tmp_d.mutable_data()->::ns::Base::ptr = nullptr;"),
+          ContainsRegex(
+              R"(const auto sapi_unsynced_ptr_d__c__c_ns_c__c_Base_c__c_ptr =\s*d->::ns::Base::ptr;)"),
+          HasSubstr("d->::ns::Base::ptr = "
+                    "sapi_unsynced_ptr_d__c__c_ns_c__c_Base_c__c_ptr;")));
+}
+
+TEST(EmitHostSrcTest,
+     StructSyncSanitizesTemplateAndMultiLevelBaseIdentifierSuffixes) {
+  ir::Parameter singleton_derived{
+      .name = "d",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "Derived"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kInOut,
+              .unsynced_pointer_paths =
+                  {
+                      "::ns::Box<int>::ptr",
+                      "::ns::Box<ns::Tag, 4>::ptr",
+                      "::ns::GrandBase::root_ptr",
+                  },
+              .is_shallow = true,
+          },
+  };
+  ir::Parameter array_derived{
+      .name = "items",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "Derived"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kInOut,
+              .unsynced_pointer_paths = {"::ns::Box<ns::Tag, 4>::ptr"},
+              .is_shallow = true,
+              .array_bounds = ElemCount("count"),
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "update_template_derived",
+      .parameters =
+          {
+              std::move(singleton_derived),
+              std::move(array_derived),
+              ScalarArg("count", "size_t"),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          HasSubstr(
+              "sapi_tmp_d.mutable_data()->::ns::Box<int>::ptr = nullptr;"),
+          HasSubstr("sapi_tmp_d.mutable_data()->::ns::Box<ns::Tag, 4>::ptr = "
+                    "nullptr;"),
+          HasSubstr("sapi_tmp_d.mutable_data()->::ns::GrandBase::root_ptr = "
+                    "nullptr;"),
+          ContainsRegex(
+              R"(const auto\s+sapi_unsynced_ptr_d__c__c_ns_c__c_Box_x3c_int_x3e__c__c_ptr =\s*d->::ns::Box<int>::ptr;)"),
+          ContainsRegex(
+              R"(d->::ns::Box<int>::ptr =\s*sapi_unsynced_ptr_d__c__c_ns_c__c_Box_x3c_int_x3e__c__c_ptr;)"),
+          ContainsRegex(
+              R"(const auto\s+sapi_unsynced_ptr_d__c__c_ns_c__c_Box_x3c_ns_c__c_Tag_x2c__x20_4_x3e__c__c_ptr =\s*d->::ns::Box<ns::Tag, 4>::ptr;)"),
+          ContainsRegex(
+              R"(const auto\s+sapi_unsynced_ptr_d__c__c_ns_c__c_GrandBase_c__c_root__ptr =\s*d->::ns::GrandBase::root_ptr;)"),
+          ContainsRegex(
+              R"(sapi_structs_items\[sapi_i\]\.::ns::Box<ns::Tag, 4>::ptr =\s*nullptr;)"),
+          ContainsRegex(
+              R"(const auto\s+sapi_unsynced_ptr__c__c_ns_c__c_Box_x3c_ns_c__c_Tag_x2c__x20_4_x3e__c__c_ptr =\s*items\[sapi_i\]\.::ns::Box<ns::Tag, 4>::ptr;)"),
+          ContainsRegex(
+              R"(items\[sapi_i\]\.::ns::Box<ns::Tag, 4>::ptr =\s*sapi_unsynced_ptr__c__c_ns_c__c_Box_x3c_ns_c__c_Tag_x2c__x20_4_x3e__c__c_ptr;)"),
+          Not(ContainsRegex(R"(sapi_unsynced_ptr_[A-Za-z0-9_]*[<>,])"))));
+}
+
+TEST(EmitHostSrcTest,
+     CallbackStructSyncScrubsUnsyncedPointersAndZeroInitsOutStaging) {
+  ir::Parameter cb_inout{
+      .name = "io_state",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "MyState"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kInOut,
+              .unsynced_pointer_paths = {"host_only_ptr"},
+              .is_shallow = true,
+          },
+  };
+  ir::Parameter cb_out{
+      .name = "out_state",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "MyState"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kOut,
+              .unsynced_pointer_paths = {"host_only_ptr"},
+              .is_shallow = true,
+          },
+  };
+  ir::Parameter cb_param{
+      .name = "cb",
+      .type = ir::TypeInfo{.kind = ir::TypeKind::kCallback,
+                           .canonical_name = "void (*)(MyState*, MyState*)"},
+      .payload =
+          ir::CallbackParam{
+              .callback_parameters = {std::move(cb_inout), std::move(cb_out)},
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "run_state_cb",
+      .parameters = {std::move(cb_param)},
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          HasSubstr("sapi_host_io_state->host_only_ptr = nullptr;"),
+          ContainsRegex(
+              R"(memset\(sapi_arr_out_state->GetData\(\),\s*0,\s*sapi_arr_out_state->GetSize\(\)\);)"),
+          HasSubstr("sapi_host_out_state->host_only_ptr = nullptr;")));
+}
+
+// An `out_ptr` struct with `SANDBOX_OPAQUE_PTR` fields starts zeroed in the
+// sandbox, so that an early return of the sandboxee gives null opaque pointers
+// to the host instead of uninitialized sandbox memory. This applies to struct
+// syncs and to plain struct buffers, for single structs and for arrays.
+TEST(EmitHostSrcTest, OutStructsWithSandboxOpaqueFieldsStartZeroedWithPtrBoth) {
+  const ir::TypeInfo mixed_type{.kind = ir::TypeKind::kStruct,
+                                .canonical_name = "MixedStruct"};
+  ir::Parameter shallow{
+      .name = "shallow",
+      .type = PointerTo(mixed_type),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kOut,
+              .unsynced_pointer_paths = {"raw_ptr"},
+              .has_sandbox_opaque_fields = true,
+              .is_shallow = true,
+          },
+  };
+  ir::Parameter shallow_arr{
+      .name = "shallow_arr",
+      .type = PointerTo(mixed_type),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kOut,
+              .has_sandbox_opaque_fields = true,
+              .is_shallow = true,
+              .array_bounds = ElemCount("count"),
+          },
+  };
+  auto opaque_out_buffer = [&](absl::string_view name,
+                               ir::BufferBounds bounds) {
+    ir::Parameter param =
+        BufferArg(name, mixed_type, PointerDir::kOut, std::move(bounds));
+    param.As<ir::BufferParam>()->has_sandbox_opaque_fields = true;
+    return param;
+  };
+  ir::Parameter mixed = opaque_out_buffer("mixed", ir::bounds::Singleton{});
+  ir::Parameter mixed_arr = opaque_out_buffer("mixed_arr", ElemCount("count"));
+  ir::Parameter listed = opaque_out_buffer(
+      "listed", ir::bounds::ElemSizedByOutparam{.outparam_name = "out_count",
+                                                .capacity_expr = "cap_bytes"});
+  ir::Parameter retained = opaque_out_buffer("retained", ElemCount("count"));
+  retained.As<ir::BufferParam>()->context_bound.retain_and_bind =
+      RetainAndBind{.context = "ctx", .binding_name = "slot"};
+  // An `out_ptr` struct without `SANDBOX_OPAQUE_PTR` fields keeps `PtrAfter()`.
+  ir::Parameter plain =
+      BufferArg("plain", mixed_type, PointerDir::kOut, ir::bounds::Singleton{});
+
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "init_mixed",
+      .parameters =
+          {
+              ir::Parameter{
+                  .name = "ctx",
+                  .type = PointerTo(VoidType()),
+                  .payload =
+                      ir::OpaquePointerParam{
+                          .direction = PointerDir::kSandboxOpaque,
+                      },
+              },
+              std::move(shallow),
+              std::move(shallow_arr),
+              std::move(mixed),
+              std::move(mixed_arr),
+              std::move(listed),
+              BufferArg("out_count", ScalarType("size_t"), PointerDir::kOut,
+                        ir::bounds::Singleton{}),
+              std::move(retained),
+              std::move(plain),
+              ScalarArg("count", "size_t"),
+              ScalarArg("cap_bytes", "size_t"),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          // Struct sync: zero-initialized staging, unsynced pointers scrubbed.
+          HasSubstr("sapi::v::Struct<MixedStruct> sapi_tmp_shallow("
+                    "(MixedStruct){});"),
+          ContainsRegex(
+              R"(memset\(static_cast<void\*>\(sapi_tmp_shallow\.mutable_data\(\)\),\s*0,\s*sizeof\(MixedStruct\)\);)"),
+          HasSubstr("sapi_tmp_shallow.mutable_data()->raw_ptr = nullptr;"),
+          HasSubstr("sapi_tmp_shallow.PtrBoth()"),
+          // Struct sync array: value-initialized staging, no copy of the
+          // caller's uninitialized elements.
+          Not(HasSubstr("sapi_structs_shallow_arr[sapi_i] = "
+                        "shallow_arr[sapi_i];")),
+          ContainsRegex(
+              R"(memset\(static_cast<void\*>\(sapi_structs_shallow_arr\.data\(\)\),\s*0,\s*sapi_structs_shallow_arr\.size\(\) \* sizeof\(MixedStruct\)\);)"),
+          HasSubstr("sapi_tmp_shallow_arr.PtrBoth()"),
+          // Plain single struct: zero-initialized staging.
+          HasSubstr("sapi::v::Struct<MixedStruct> sapi_tmp_mixed("
+                    "(MixedStruct){});"),
+          ContainsRegex(
+              R"(memset\(static_cast<void\*>\(sapi_tmp_mixed\.mutable_data\(\)\),\s*0,\s*sizeof\(MixedStruct\)\);)"),
+          HasSubstr("sapi_tmp_mixed.PtrBoth()"),
+          // Plain struct array: the zeroed host buffer goes in with
+          // `PtrBoth()`.
+          ContainsRegex(
+              R"(memset\(reinterpret_cast<char\*>\(mixed_arr\),\s*0,\s*sapi_tmp_mixed_arr\.GetSize\(\)\);)"),
+          HasSubstr("sapi_tmp_mixed_arr.PtrBoth()"),
+          // Array sized by an outparam: the full zeroed capacity goes in.
+          ContainsRegex(
+              R"(memset\(reinterpret_cast<char\*>\(listed\),\s*0,\s*sapi_tmp_listed\.GetSize\(\)\);)"),
+          ContainsRegex(
+              R"(CopyToSandbox\(\s*reinterpret_cast<uintptr_t>\(sapi_tmp_listed\.GetRemote\(\)\),\s*absl::MakeSpan\(reinterpret_cast<const char\*>\(listed\),\s*sapi_tmp_listed\.GetSize\(\)\)\))"),
+          HasSubstr("sapi_tmp_listed.PtrNone()"),
+          // Retained array: the full zeroed capacity goes in.
+          ContainsRegex(
+              R"(memset\(reinterpret_cast<char\*>\(retained\),\s*0,\s*sapi_cap_retained\);)"),
+          ContainsRegex(
+              R"(CopyToSandbox\(\s*sapi_tmp_retained\.GetRemoteValue\(\),\s*absl::MakeSpan\(reinterpret_cast<const char\*>\(retained\),\s*sapi_cap_retained\)\))"),
+          HasSubstr("sapi_tmp_plain.PtrAfter()"),
+          Not(HasSubstr("sapi_tmp_plain.mutable_data()"))));
+}
+
+// An `out_ptr` struct with caller-allocated member buffers starts as a copy of
+// the caller's struct, so it zeroes its `SANDBOX_OPAQUE_PTR` fields before the
+// call instead of sending their caller values to the sandboxee.
+TEST(EmitHostSrcTest, OutStructWithCallerBuffersZeroesSandboxOpaqueFields) {
+  const ir::TypeInfo reader_type{.kind = ir::TypeKind::kStruct,
+                                 .canonical_name = "Reader"};
+  auto reader_sync = [&](absl::string_view name, ir::BufferBounds bounds) {
+    return ir::Parameter{
+        .name = std::string(name),
+        .type = PointerTo(reader_type),
+        .payload =
+            ir::StructSyncParam{
+                .direction = PointerDir::kOut,
+                .members =
+                    {
+                        ir::StructMemberSync{
+                            .member_name = "buf",
+                            .parent_prefix = absl::StrCat(name, "->"),
+                            .direction = PointerDir::kOut,
+                            .bounds = ElemCount(absl::StrCat(name, "->len")),
+                        },
+                    },
+                .has_sandbox_opaque_fields = true,
+                .sandbox_opaque_paths = {"handle", "inner.state"},
+                .array_bounds = std::move(bounds),
+            },
+    };
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "open_readers",
+      .parameters =
+          {
+              reader_sync("reader", ir::bounds::Singleton{}),
+              reader_sync("readers", ElemCount("count")),
+              ScalarArg("count", "size_t"),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          ContainsRegex(
+              R"(sapi::v::Struct<Reader> sapi_tmp_reader\(reader != nullptr \? \*reader\s*: \(Reader\)\{\}\);)"),
+          HasSubstr("sapi_tmp_reader.mutable_data()->handle = {};"),
+          HasSubstr("sapi_tmp_reader.mutable_data()->inner.state = {};"),
+          Not(HasSubstr("memset(static_cast<void*>(sapi_tmp_reader")),
+          HasSubstr("sapi_structs_readers[sapi_i] = readers[sapi_i];"),
+          HasSubstr("sapi_structs_readers[sapi_i].handle = {};"),
+          HasSubstr("sapi_structs_readers[sapi_i].inner.state = {};")));
+}
+
+// An `out_ptr` buffer of structs with `SANDBOX_OPAQUE_PTR` fields also starts
+// zeroed in the sandbox behind a multi-level pointer and as a synced struct
+// member, of a single struct and of a struct array. The zeroed host buffer goes
+// in before the call.
+TEST(EmitHostSrcTest, OpaqueOutBuffersBehindPointersAndMembersStartZeroed) {
+  const ir::TypeInfo mixed_type{.kind = ir::TypeKind::kStruct,
+                                .canonical_name = "MixedStruct"};
+  const ir::TypeInfo holder_type{.kind = ir::TypeKind::kStruct,
+                                 .canonical_name = "Holder"};
+  // `MixedStruct**` with an `in_ptr` outer pointer and an `out_ptr` pointee.
+  ir::Parameter mixed_pointee = BufferArg(
+      "out_mixed_td", mixed_type, PointerDir::kOut, ir::bounds::Singleton{});
+  mixed_pointee.As<ir::BufferParam>()->has_sandbox_opaque_fields = true;
+  auto pointee = std::make_shared<ir::Parameter>(std::move(mixed_pointee));
+  ir::Parameter pp{
+      .name = "pp",
+      .type = PointerTo(pointee->type),
+      .payload =
+          ir::BufferParam{
+              .direction = PointerDir::kIn,
+              .bounds = ir::bounds::Singleton{},
+              .pointee = pointee,
+          },
+  };
+  // Synced `out_ptr` members, with and without `SANDBOX_OPAQUE_PTR` fields.
+  auto holder_sync = [&](absl::string_view name, ir::BufferBounds bounds) {
+    auto member = [&](absl::string_view member_name, bool opaque) {
+      return ir::StructMemberSync{
+          .member_name = std::string(member_name),
+          .parent_prefix = absl::StrCat(name, "->"),
+          .direction = PointerDir::kOut,
+          .bounds = ir::bounds::Singleton{},
+          .has_sandbox_opaque_fields = opaque,
+      };
+    };
+    ir::StructMemberSync retained = member("retained", true);
+    retained.context_bound.retain_and_bind =
+        RetainAndBind{.context = "ctx", .binding_name = "slot"};
+    return ir::Parameter{
+        .name = std::string(name),
+        .type = PointerTo(holder_type),
+        .payload =
+            ir::StructSyncParam{
+                .direction = PointerDir::kInOut,
+                .members = {member("mixed", true), member("plain", false),
+                            std::move(retained)},
+                .array_bounds = std::move(bounds),
+            },
+    };
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "fill_mixed",
+      .parameters =
+          {
+              ir::Parameter{
+                  .name = "ctx",
+                  .type = PointerTo(VoidType()),
+                  .payload =
+                      ir::OpaquePointerParam{
+                          .direction = PointerDir::kSandboxOpaque,
+                      },
+              },
+              std::move(pp),
+              holder_sync("holder", ir::bounds::Singleton{}),
+              holder_sync("holders", ElemCount("count")),
+              ScalarArg("count", "size_t"),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  // The zeroed host buffer goes in between the allocation and the call.
+  constexpr absl::string_view kZeroedArrIn =
+      R"(memset\(sapi_arr->GetData\(\), 0, sapi_arr->GetSize\(\)\);\s*)"
+      R"(sandbox->Check\(sandbox->TransferToSandboxee\(sapi_arr\.get\(\)\)\);)";
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          // Multi-level pointer: the `out_ptr` pointee.
+          ContainsRegex(absl::StrCat(
+              R"(Allocate\(sapi_arr\.get\(\), /\*automatic_free=\*/true\)\);\s*)",
+              kZeroedArrIn, R"(\s*sapi_remote_pp = )")),
+          // Members of a single struct.
+          ContainsRegex(
+              R"(memset\(reinterpret_cast<char\*>\(holder->mixed\), 0,\s*sapi_member_size_holder_mixed\);\s*sandbox->Check\(\s*sandbox->rpc_channel\(\)\s*->CopyToSandbox\(\s*reinterpret_cast<uintptr_t>\(sapi_sb_copy_holder_mixed\))"),
+          ContainsRegex(
+              R"(memset\(reinterpret_cast<char\*>\(holder->retained\), 0,\s*sapi_member_size_holder_retained\);)"),
+          Not(HasSubstr("memset(reinterpret_cast<char*>(holder->plain)")),
+          Not(ContainsRegex(
+              R"(CopyToSandbox\(\s*reinterpret_cast<uintptr_t>\(sapi_sb_copy_holder_plain\))")),
+          // Members of the struct array elements.
+          ContainsRegex(absl::StrCat(
+              R"(sapi_cap_holders_mixed\[sapi_i\] = sapi_arr->GetSize\(\);\s*)",
+              R"(sandbox->Check\(\s*sandbox->Allocate\(sapi_arr\.get\(\), )",
+              R"(/\*automatic_free=\*/true\)\);\s*)", kZeroedArrIn)),
+          ContainsRegex(
+              R"(/\*automatic_free=\*/false\)\);\s*memset\(sapi_arr\.GetData\(\), 0, sapi_arr\.GetSize\(\)\);\s*sandbox->Check\(sandbox->TransferToSandboxee\(&sapi_arr\)\);)"),
+          Not(ContainsRegex(absl::StrCat(
+              R"(sapi_cap_holders_plain\[sapi_i\] = sapi_arr->GetSize\(\);\s*)",
+              R"(sandbox->Check\(\s*sandbox->Allocate\(sapi_arr\.get\(\), )",
+              R"(/\*automatic_free=\*/true\)\);\s*memset)")))));
+}
+
+TEST(EmitHostSrcTest, NullTerminatedStructArrayZeroesTrailingSentinel) {
+  ir::Parameter ops{
+      .name = "ops",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "const OpEntry",
+                                     .is_const = true}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kIn,
+              .unsynced_pointer_paths = {"host_ptr"},
+              .is_shallow = true,
+              .array_bounds = ir::bounds::NullTerminated{},
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "apply_ops",
+      .parameters = {std::move(ops)},
+  });
+  ASSERT_THAT(src, IsOk());
+  // `std::vector` runs default member initializers on the sentinel, which the
+  // per-element scrub loop never visits. Thus, all its bytes are zeroed after
+  // the loop and before the array goes to the sandboxee.
+  const size_t scrub_pos =
+      src->find("sapi_structs_ops[sapi_i].host_ptr = nullptr;");
+  const size_t sentinel_pos = src->find(
+      "memset(static_cast<void*>(&sapi_structs_ops[sapi_count_ops]), 0,");
+  const size_t transfer_pos = src->find("sapi::v::Array<char> sapi_tmp_ops(");
+  ASSERT_NE(scrub_pos, std::string::npos);
+  ASSERT_NE(sentinel_pos, std::string::npos);
+  ASSERT_NE(transfer_pos, std::string::npos);
+  EXPECT_LT(scrub_pos, sentinel_pos);
+  EXPECT_LT(sentinel_pos, transfer_pos);
+  EXPECT_THAT(
+      *src,
+      ContainsRegex(
+          R"(memset\(static_cast<void\*>\(&sapi_structs_ops\[sapi_count_ops\]\),\s*0,\s*sizeof\(OpEntry\)\);)"));
+}
+
+TEST(EmitHostSrcTest, CallbackOnlyOutStructZeroesCallbackFieldsBeforeCall) {
+  ir::Parameter hooks_out{
+      .name = "out_hooks",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "CalculatorHooks"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kOut,
+              .callbacks =
+                  {
+                      ir::StructCallbackField{
+                          .member_name = "combine",
+                          .typedef_name = "adder",
+                      },
+                  },
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "get_hooks",
+      .parameters = {std::move(hooks_out)},
+  });
+  ASSERT_THAT(src, IsOk());
+  // The staging copy goes in with `PtrBoth()`. Its callback field must not
+  // keep a default member initializer that points into the host.
+  const size_t zero_pos =
+      src->find("sapi_tmp_out_hooks.mutable_data()->combine = nullptr;");
+  const size_t call_pos = src->find("api.sapi_wrapper_get_hooks(");
+  ASSERT_NE(zero_pos, std::string::npos);
+  ASSERT_NE(call_pos, std::string::npos);
+  EXPECT_LT(zero_pos, call_pos);
+  EXPECT_THAT(*src, AllOf(HasSubstr("sapi::v::Struct<CalculatorHooks> "
+                                    "sapi_tmp_out_hooks((CalculatorHooks){});"),
+                          HasSubstr("sapi_tmp_out_hooks.PtrBoth()")));
+}
+
+TEST(EmitHostSrcTest,
      CompileCheckedSizeExprHandlesPrecedenceSubtractionAndTernary) {
   ir::Function func{
       .name = "compute_slice",
@@ -2536,6 +3161,49 @@ TEST(EmitHostSrcTest, CompileCheckedSizeExprRejectsUncheckableOperators) {
           Not(HasSubstr("CheckedToSizeT(std::max(total, parts * 2))")),
           Not(HasSubstr("CheckedToSizeT(lens[parts - 1])")),
           Not(HasSubstr("CheckedToSizeT(1'000 + (total & parts))"))));
+}
+
+TEST(EmitHostSrcTest, OutSlotsAndStructSyncWithCallbacksOrOpaqueUsePtrBoth) {
+  ir::Parameter hooks_out{
+      .name = "out_hooks",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "CalculatorHooks"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kOut,
+              .callbacks =
+                  {
+                      ir::StructCallbackField{
+                          .member_name = "combine",
+                          .typedef_name = "adder",
+                      },
+                  },
+          },
+  };
+  ir::Parameter ctx_param{
+      .name = "ctx",
+      .type = PointerTo(VoidType()),
+      .payload =
+          ir::OpaquePointerParam{.direction = PointerDir::kSandboxOpaque},
+  };
+  ir::Parameter bound_out =
+      BufferArg("bound_buf", ScalarType("const char"), PointerDir::kOut,
+                ir::bounds::Singleton{});
+  bound_out.As<ir::BufferParam>()->context_bound.copy_from_and_bind =
+      CopyFromAndBindOutPtr{.context = "ctx", .binding_name = "slot"};
+
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "populate_outputs",
+      .parameters =
+          {
+              std::move(ctx_param),
+              std::move(hooks_out),
+              std::move(bound_out),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(*src, AllOf(HasSubstr("sapi_tmp_out_hooks.PtrBoth()"),
+                          HasSubstr("sapi_tmp_bound_buf.PtrBoth()")));
 }
 
 TEST(EmitHostSrcTest, AliasHostPtrReturnVerifiesRemoteIdentity) {

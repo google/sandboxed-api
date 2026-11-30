@@ -45,6 +45,7 @@ int RepeatStream(InOutStream* stream);
 
 // Example of shallow struct syncing.
 void ClearStream(InOutStream* stream);
+void InitShallowStreamDefaults(InOutStream* stream);
 
 // Example of retain and bind syncing.
 struct Span {
@@ -90,6 +91,19 @@ void InitCallbackHolder(CallbackHolder* holder, int scale);
 // Returns `holder->transform(value) * holder->scale`, or -1 if `transform` is
 // null.
 int ApplyCallbackHolder(const CallbackHolder* holder, int value);
+
+// Example of an output struct with a caller-allocated buffer and a
+// sandbox-allocated opaque handle.
+struct OutReader {
+  uint8_t* buf;  // Caller-allocated, `len` bytes
+  size_t len;
+  void* handle;  // Sandbox-allocated opaque pointer
+};
+
+// Unless `fail` is set, fills `reader->buf` with 1, 2, 3, ... and sets
+// `reader->handle`. Returns the address of `reader` that the callee sees, which
+// differs from the caller's address for a marshaled copy.
+uintptr_t FillOutReader(OutReader* reader, int fail);
 
 }  // extern "C"
 

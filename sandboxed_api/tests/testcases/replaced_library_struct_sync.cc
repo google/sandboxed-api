@@ -48,7 +48,22 @@ int RepeatStream(InOutStream* stream) {
   return 0;
 }
 
-void ClearStream(InOutStream* stream) { free(stream->prev_count); }
+void ClearStream(InOutStream* stream) {
+  free(stream->prev_count);
+  stream->prev_count = nullptr;
+  stream->did_truncate_out = false;
+}
+
+void InitShallowStreamDefaults(InOutStream* stream) {
+  stream->input = nullptr;
+  stream->in_size = 0;
+  stream->output = nullptr;
+  stream->out_size = 64;
+  stream->trunc_error_msg = nullptr;
+  stream->did_truncate_out = false;
+  stream->count = nullptr;
+  stream->prev_count = nullptr;
+}
 
 Image* CreateImage(const Span* span, size_t width, size_t height) {
   if (span == nullptr || span->data == nullptr) {
@@ -97,4 +112,16 @@ int ApplyCallbackHolder(const CallbackHolder* holder, int value) {
     return -1;
   }
   return holder->transform(value) * holder->scale;
+}
+
+int kOutReaderHandle = 0;
+
+uintptr_t FillOutReader(OutReader* reader, int fail) {
+  if (!fail) {
+    for (size_t i = 0; i < reader->len; ++i) {
+      reader->buf[i] = static_cast<uint8_t>(i + 1);
+    }
+    reader->handle = &kOutReaderHandle;
+  }
+  return reinterpret_cast<uintptr_t>(reader);
 }

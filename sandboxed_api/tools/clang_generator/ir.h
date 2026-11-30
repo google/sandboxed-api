@@ -221,6 +221,10 @@ struct StructMemberSync {
   BufferBounds bounds;
   ContextBoundAnnotations context_bound;
   LifetimePolicy lifetime = lifetime::ScopedCall{};
+  // True if the member points to structs that have `SANDBOX_OPAQUE_PTR` fields
+  // (also in nested records or C++ bases). An `out_ptr` member buffer then
+  // starts zeroed in the sandbox, like an `out_ptr` buffer argument.
+  bool has_sandbox_opaque_fields = false;
 
   // Full member access path (e.g., "foo->bar").
   std::string access_path() const {
@@ -250,6 +254,12 @@ struct BufferParam {
   LifetimePolicy lifetime;
   ContextBoundAnnotations context_bound;
   bool uninitialized = false;
+  // True if the pointee is a struct, or an array of structs, that has
+  // `SANDBOX_OPAQUE_PTR` fields (also in nested records or C++ bases). An
+  // `out_ptr` buffer then starts zeroed in the sandbox, also behind a
+  // multi-level pointer, so that an early return of the sandboxee gives null
+  // opaque pointers to the host instead of uninitialized sandbox memory.
+  bool has_sandbox_opaque_fields = false;
   std::shared_ptr<Parameter> pointee = nullptr;
 };
 
@@ -286,6 +296,20 @@ struct StructSyncParam {
   PointerDir direction = PointerDir::kIn;
   std::vector<StructMemberSync> members;
   std::vector<StructCallbackField> callbacks;
+  // Relative member paths (e.g., "input", "nested.ptr") of unsynced non-opaque
+  // pointer, function-pointer, or member-pointer fields that must be scrubbed
+  // to nullptr across the sandbox boundary and restored on INOUT calls.
+  std::vector<std::string> unsynced_pointer_paths;
+  // True if the struct has `SANDBOX_OPAQUE_PTR` fields (also in nested records
+  // or C++ bases). An `out_ptr` struct then starts zeroed in the sandbox
+  // (`PtrBoth()`), like a struct with callback or `lifetime_malloc` members.
+  bool has_sandbox_opaque_fields = false;
+  // Relative member paths of the `SANDBOX_OPAQUE_PTR` fields that generated
+  // code can name (public, not const, and not in an array, a union, or an
+  // unnameable base). An `out_ptr` struct with caller-allocated member buffers
+  // starts as a copy of the caller's struct and zeroes these fields, so that
+  // their caller values do not reach the sandboxee.
+  std::vector<std::string> sandbox_opaque_paths;
   bool is_shallow = false;
   BufferBounds array_bounds = bounds::Singleton{};
   ContextBoundAnnotations context_bound;

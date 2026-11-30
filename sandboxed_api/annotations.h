@@ -595,11 +595,16 @@
 // Annotations for deeply syncing non-trivially copyable structures.
 //
 // Specify access paths from the struct pointer parameter to any pointer fields
-// that need deep syncing. All unspecified pointers are copied shallowly.
+// that need deep syncing. Unsynced non-`SANDBOX_OPAQUE_PTR` pointer fields are
+// scrubbed to `nullptr` in the sandbox copy and restored (`INOUT`) or cleared
+// (`OUT`) on the host after the call.
 //
 // Current limitations:
 // - Only single-layer dereferencing is supported in access paths.
 // - Pointers are assumed to be host-allocated and non-aliasing.
+// - Access paths can only name fields of the struct itself, not fields of its
+//   C++ base classes.
+// - Structs with reference fields are not supported.
 //
 // Access paths are grouped with context-sensitive annotations (direction,
 // lifetime, or binding) inside `{ ... }`, separated by commas.
@@ -615,7 +620,7 @@
 //
 //   // Annotate that `data` is an array (not just one elem).
 //   SANDBOX_ANNOTATE_STRUCT(struct IntVector {
-//     char* data SANDBOX_ELEM_SIZED_BY(len);
+//     int* data SANDBOX_ELEM_SIZED_BY(len);
 //     size_t len;
 //   };)
 //

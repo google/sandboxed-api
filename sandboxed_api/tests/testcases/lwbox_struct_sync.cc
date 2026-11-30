@@ -36,6 +36,8 @@ int RepeatStream(InOutStream* stream SANDBOX_INOUT_PTR SANDBOX_STRUCT_SYNC(
 
 // Shallow sync example.
 void ClearStream(InOutStream* stream SANDBOX_INOUT_PTR SANDBOX_SHALLOW_SYNC);
+void InitShallowStreamDefaults(
+    InOutStream* stream SANDBOX_OUT_PTR SANDBOX_SHALLOW_SYNC);
 
 // Retain and bind example.
 SANDBOX_ANNOTATE_STRUCT(struct Span {
@@ -73,5 +75,17 @@ SANDBOX_ANNOTATE_STRUCT(struct CallbackHolder {
 void InitCallbackHolder(CallbackHolder* holder SANDBOX_OUT_PTR, int scale);
 
 int ApplyCallbackHolder(const CallbackHolder* holder SANDBOX_IN_PTR, int value);
+
+// Output struct with a caller-allocated buffer: the generated code copies the
+// caller's struct for `buf` and `len`, but zeroes the opaque `handle`.
+SANDBOX_ANNOTATE_STRUCT(struct OutReader {
+  uint8_t* buf SANDBOX_BYTE_SIZED_BY(len);
+  size_t len;
+  void* handle SANDBOX_OPAQUE_PTR;
+};)
+
+uintptr_t FillOutReader(OutReader* reader SANDBOX_OUT_PTR
+                            SANDBOX_STRUCT_SYNC({reader->buf, out_ptr}),
+                        int fail);
 
 }  // extern "C"

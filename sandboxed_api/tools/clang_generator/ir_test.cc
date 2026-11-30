@@ -39,13 +39,16 @@
 #include "clang/Basic/LLVM.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendAction.h"
+#include "clang/Frontend/FrontendActions.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include "sandboxed_api/call.h"
 #include "sandboxed_api/testing.h"
 #include "sandboxed_api/tools/clang_generator/annotations.h"
 #include "sandboxed_api/tools/clang_generator/arg_converter.h"
+#include "sandboxed_api/tools/clang_generator/codegen.h"
 #include "sandboxed_api/tools/clang_generator/frontend_action_test_util.h"
+#include "sandboxed_api/tools/clang_generator/generator.h"
 
 namespace sapi {
 namespace ir {
@@ -4994,6 +4997,795 @@ TEST_F(IrConvertTest,
                                  "unsupported pointee type")));
 }
 
+TEST_F(IrConvertTest,
+       ShallowAndExplicitStructSyncRejectNonTriviallyCopyableAndFlexArray) {
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct NonTrivialCopy {
+      int x;
+      NonTrivialCopy(const NonTrivialCopy& other) : x(other.x) {}
+      ~NonTrivialCopy() {}
+    };
+    extern "C" void sync_nontrivial(
+        NonTrivialCopy* s [[clang::annotate("sandbox", "inout_ptr")]]
+                          [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "sync_nontrivial"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct FlexPacket {
+      int count;
+      char payload[];
+    };
+    extern "C" void sync_flex(
+        FlexPacket* p [[clang::annotate("sandbox", "inout_ptr")]]
+                      [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "sync_flex"),
+              StatusIs(absl::StatusCode::kInvalidArgument));
+}
+
+TEST_F(IrConvertTest,
+       StructSyncCollectsUnsyncedPointerPathsAndRejectsUnscrubbableFields) {
+  // Shallow struct sync collects unsynced data/function pointers while skipping
+  // synced and SANDBOX_OPAQUE_PTR members.
+  RecordAnnotations rec_ann{
+      .name = "StreamBox",
+      .member_annotations =
+          {
+              DataMemberAnnotations{
+                  .name = "opaque_tok",
+                  .ptr_dir = PointerDir::kSandboxOpaque,
+              },
+              DataMemberAnnotations{
+                  .name = "synced_buf",
+                  .size_type = ElemSizedBy{"len"},
+                  .ptr_dir = PointerDir::kInOut,
+              },
+          },
+  };
+
+  // Shallow struct sync scrubs every non-opaque pointer (including fields with
+  // record-level size annotations that are not synced on this shallow call),
+  // while skipping SANDBOX_OPAQUE_PTR members.
+  set_input_file("shallow_scrub.cc");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const Function func,
+      ConvertSnippetToIR(R"(
+    struct NestedHooks {
+      void (*raw_cb)(int);
+    };
+    struct StreamBox {
+      const char* raw_in;
+      int* synced_buf;
+      void* opaque_tok;
+      int len;
+      NestedHooks nested;
+    };
+    extern "C" void clear_stream(
+        StreamBox* s [[clang::annotate("sandbox", "inout_ptr")]]
+                     [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                         "clear_stream", {{"StreamBox", rec_ann}}));
+  ASSERT_EQ(func.parameters.size(), 1);
+  const auto* sync = func.parameters[0].As<StructSyncParam>();
+  ASSERT_NE(sync, nullptr);
+  EXPECT_THAT(sync->unsynced_pointer_paths,
+              ::testing::ElementsAre("raw_in", "synced_buf", "nested.raw_cb"));
+
+  // Explicit struct_sync skips members that ARE synced (`s->synced_buf`) as
+  // well as SANDBOX_OPAQUE_PTR (`opaque_tok`), scrubbing only unsynced
+  // `raw_in`.
+  set_input_file("explicit_scrub.cc");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const Function explicit_func,
+      ConvertSnippetToIR(R"(
+    struct StreamBox {
+      const char* raw_in;
+      int* synced_buf;
+      void* opaque_tok;
+      int len;
+    };
+    extern "C" void run_stream(
+        StreamBox* s [[clang::annotate("sandbox", "inout_ptr")]]
+                     [[clang::annotate("sandbox", "struct_sync", "L1",
+                                       "{s->synced_buf", "inout_ptr}", "$")]]);
+  )",
+                         "run_stream", {{"StreamBox", rec_ann}}));
+  ASSERT_EQ(explicit_func.parameters.size(), 1);
+  const auto* explicit_sync = explicit_func.parameters[0].As<StructSyncParam>();
+  ASSERT_NE(explicit_sync, nullptr);
+  EXPECT_THAT(explicit_sync->unsynced_pointer_paths,
+              ::testing::ElementsAre("raw_in"));
+
+  // Explicit struct_sync without shallow_struct_sync rejects raw function ptrs.
+  set_input_file("fn_box.cc");
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    struct FnBox {
+      int* data;
+      void (*raw_cb)(int);
+    };
+    extern "C" void run_fn_box(
+        FnBox* b [[clang::annotate("sandbox", "inout_ptr")]]
+                 [[clang::annotate("sandbox", "struct_sync", "L1",
+                                   "{b->data", "inout_ptr}", "$")]]);
+  )",
+                         "run_fn_box"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("raw_cb")));
+
+  // Top-level const, private, and array unsynced pointers cannot be scrubbed.
+  set_input_file("const_ptr_box.cc");
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    struct ConstPtrBox {
+      int* const pinned_ptr;
+      int x;
+    };
+    extern "C" void bad_const_ptr(
+        ConstPtrBox* b [[clang::annotate("sandbox", "inout_ptr")]]
+                       [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                         "bad_const_ptr"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("pinned_ptr")));
+
+  set_input_file("priv_ptr_box.cc");
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    class PrivatePtrBox {
+     public:
+      int x;
+     private:
+      int* secret_ptr;
+    };
+    extern "C" void bad_priv_ptr(
+        PrivatePtrBox* b [[clang::annotate("sandbox", "inout_ptr")]]
+                         [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                         "bad_priv_ptr"),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("secret_ptr")));
+
+  set_input_file("arr_ptr_box.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct ArrayPtrBox {
+      int* ptrs[2];
+    };
+    extern "C" void bad_arr_ptr(
+        ArrayPtrBox* b [[clang::annotate("sandbox", "inout_ptr")]]
+                       [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "bad_arr_ptr"),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("ptrs")));
+}
+
+TEST_F(IrConvertTest, StructSyncScrubsAndValidatesInheritedFields) {
+  // Inherited pointers are scrubbed through base-qualified paths, including a
+  // base field that a field of the derived class hides.
+  set_input_file("inherited_scrub.cc");
+  SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
+                            ConvertSnippetToIR(R"(
+    namespace ns {
+    struct Root {
+      void* root_ptr;
+    };
+    struct BaseBox : Root {
+      int* base_ptr;
+      int* shadowed;
+      void (*base_cb)(int);
+      int base_len;
+    };
+    }  // namespace ns
+    struct DerivedBox : ns::BaseBox {
+      int* shadowed;
+      int len;
+    };
+    extern "C" void derived_box(
+        DerivedBox* b [[clang::annotate("sandbox", "inout_ptr")]]
+                      [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                               "derived_box"));
+  ASSERT_EQ(func.parameters.size(), 1);
+  const auto* sync = func.parameters[0].As<StructSyncParam>();
+  ASSERT_NE(sync, nullptr);
+  EXPECT_THAT(
+      sync->unsynced_pointer_paths,
+      ::testing::ElementsAre("::ns::Root::root_ptr", "::ns::BaseBox::base_ptr",
+                             "::ns::BaseBox::shadowed",
+                             "::ns::BaseBox::base_cb", "shadowed"));
+
+  // Callback typedefs only apply to the record's own fields, so an inherited
+  // function pointer needs SANDBOX_SHALLOW_SYNC or SANDBOX_OPAQUE_PTR.
+  set_input_file("inherited_fn.cc");
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    struct FnBase {
+      void (*cb)(int);
+    };
+    struct FnDerived : FnBase {
+      int* data;
+    };
+    extern "C" void run_fn_derived(
+        FnDerived* d [[clang::annotate("sandbox", "inout_ptr")]]
+                     [[clang::annotate("sandbox", "struct_sync", "L1",
+                                       "{d->data", "inout_ptr}", "$")]]);
+  )",
+                         "run_fn_derived"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("unsynced inherited function or member pointer field "
+                         "'::FnBase::cb'")));
+
+  // The generated code cannot reach pointers inherited through non-public
+  // inheritance, so it cannot scrub them.
+  set_input_file("private_base.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct HiddenBase {
+      int* hidden_ptr;
+    };
+    struct PrivDerived : private HiddenBase {
+      int x;
+    };
+    extern "C" void bad_priv_base(
+        PrivDerived* d [[clang::annotate("sandbox", "inout_ptr")]]
+                       [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "bad_priv_base"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("'::HiddenBase::hidden_ptr' is non-public")));
+
+  // By-value structs cannot carry pointers in base classes either.
+  set_input_file("byval_base.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct ValBase {
+      int* base_ptr;
+    };
+    struct ValDerived : ValBase {
+      int len;
+    };
+    extern "C" void derived_byval(ValDerived v);
+  )",
+                                 "derived_byval"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("base 'ValBase' of")));
+}
+
+TEST_F(IrConvertTest, StructSyncScrubsTemplateAndTwoLevelLinearBases) {
+  // Explicit specializations inside `namespace ns` (`Box<Tag, 2>`) record
+  // unqualified `Tag` in `getTemplateArgsAsWritten()`. The base path emitted
+  // for `Derived` must still print canonical qualified `ns::Tag` so
+  // global-scope host wrappers compile. Two-level linear inheritance
+  // (`GrandChild : LinearChild : LinearBase` where `LinearChild` has no
+  // pointers) and multiple member subobjects sharing the same base type
+  // (`first` and `second`) are unambiguous and valid.
+  constexpr absl::string_view kHeaderDecls = R"(
+    namespace {
+    struct AnonScalarMixin {
+      int tag_id;
+    };
+    }  // namespace
+    namespace ns {
+    struct Tag {};
+    template <typename T, int N = 1>
+    struct Box {
+      int* ptr;
+    };
+    template <>
+    struct Box<Tag, 2> {
+      int* spec_ptr;
+    };
+    }  // namespace ns
+    struct ScalarDiamondRoot {
+      int common_scalar;
+    };
+    struct ScalarLeft : ScalarDiamondRoot {};
+    struct ScalarRight : ScalarDiamondRoot {};
+    struct LinearBase {
+      void* root_ptr;
+    };
+    struct LinearChild : LinearBase {
+      int child_scalar;
+    };
+    struct GrandChild : LinearChild {
+      int grand_scalar;
+    };
+    struct Derived : ns::Box<int>,
+                     ns::Box<ns::Tag, 2>,
+                     GrandChild,
+                     AnonScalarMixin,
+                     ScalarLeft,
+                     ScalarRight {
+      GrandChild first;
+      GrandChild second;
+    };
+  )";
+  set_input_file("template_and_linear_bases.cc");
+  SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
+                            ConvertSnippetToIR(absl::StrCat(kHeaderDecls, R"(
+    extern "C" void sync_template_derived(
+        Derived* d [[clang::annotate("sandbox", "inout_ptr")]]
+                   [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )"),
+                                               "sync_template_derived"));
+  ASSERT_EQ(func.parameters.size(), 1);
+  const auto* sync = func.parameters[0].As<StructSyncParam>();
+  ASSERT_NE(sync, nullptr);
+  EXPECT_THAT(sync->unsynced_pointer_paths,
+              ::testing::ElementsAre(
+                  "::ns::Box<int, 1>::ptr", "::ns::Box<ns::Tag, 2>::spec_ptr",
+                  "::LinearBase::root_ptr", "first.::LinearBase::root_ptr",
+                  "second.::LinearBase::root_ptr"));
+
+  // Verify that the generated host C++ wrapper compiles cleanly as C++20 at
+  // global scope outside `namespace ns`.
+  GeneratorOptions options;
+  options.name = "testlib";
+  options.out_file = "testlib_sapi.cc";
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const std::string host_src,
+      EmitHostSrc(options, Library{.name = "testlib", .functions = {func}},
+                  /*includes=*/{}));
+  const size_t fn_pos =
+      host_src.find("extern \"C\" void sync_template_derived");
+  ASSERT_NE(fn_pos, std::string::npos);
+  const std::string compile_tu = absl::StrCat(kHeaderDecls,
+                                              R"(
+    namespace sapi {
+    struct SandboxConfig {};
+    struct Sandbox {
+      void Check(int) {}
+    };
+    namespace lwbox {
+    inline Sandbox& SharedSandboxInstance(SandboxConfig (*)()) {
+      static Sandbox sb;
+      return sb;
+    }
+    }  // namespace lwbox
+    namespace v {
+    template <typename T>
+    class Struct {
+     public:
+      explicit Struct(const T& v) : v_(v) {}
+      T* mutable_data() { return &v_; }
+      const T& data() const { return v_; }
+      void* PtrBoth() { return &v_; }
+     private:
+      T v_;
+    };
+    }  // namespace v
+    }  // namespace sapi
+    inline ::sapi::SandboxConfig CreateMergedSandboxConfig() { return {}; }
+    struct testlibApi {
+      explicit testlibApi(::sapi::Sandbox*) {}
+      int sapi_wrapper_sync_template_derived(void*) { return 0; }
+    };
+  )",
+                                              host_src.substr(fn_pos));
+  EXPECT_THAT(RunClangTool({"tool", "-fsyntax-only", "--std=c++20", "-Werror",
+                            "host_check.cc"},
+                           {{"host_check.cc", compile_tu}},
+                           std::make_unique<clang::SyntaxOnlyAction>()),
+              IsOk());
+}
+
+TEST_F(IrConvertTest,
+       StructSyncRejectsAnonymousNamespaceBaseWithUnsyncedPointer) {
+  set_input_file("anon_ns_base.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    namespace {
+    struct AnonBase {
+      int* secret_ptr;
+    };
+    }  // namespace
+    struct DerivedFromAnon : AnonBase {
+      int x;
+    };
+    extern "C" void bad_anon_base(
+        DerivedFromAnon* d [[clang::annotate("sandbox", "inout_ptr")]]
+                           [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "bad_anon_base"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("secret_ptr"), HasSubstr("AnonBase"),
+                             HasSubstr("external linkage"))));
+}
+
+TEST_F(IrConvertTest,
+       StructSyncRejectsTemplateBaseWithAnonymousNamespaceTemplateArg) {
+  set_input_file("anon_ns_targ_base.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    namespace {
+    struct AnonTag {};
+    }  // namespace
+    namespace ns {
+    template <typename T>
+    struct Box {
+      int* ptr;
+    };
+    }  // namespace ns
+    struct DerivedFromAnonTag : ns::Box<AnonTag> {
+      int x;
+    };
+    extern "C" void bad_anon_targ(
+        DerivedFromAnonTag* d
+            [[clang::annotate("sandbox", "inout_ptr")]]
+            [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "bad_anon_targ"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("ptr"), HasSubstr("Box"),
+                             HasSubstr("external linkage"))));
+}
+
+TEST_F(IrConvertTest, StructSyncRejectsDiamondBaseWithUnsyncedPointer) {
+  set_input_file("diamond_base.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct CommonBase {
+      int* shared_ptr;
+    };
+    struct LeftBranch : CommonBase {
+      int left_val;
+    };
+    struct RightBranch : CommonBase {
+      int right_val;
+    };
+    struct DiamondDerived : LeftBranch, RightBranch {
+      int derived_val;
+    };
+    extern "C" void bad_diamond(
+        DiamondDerived* d [[clang::annotate("sandbox", "inout_ptr")]]
+                          [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "bad_diamond"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("CommonBase"), HasSubstr("shared_ptr"),
+                             HasSubstr("ambiguous"))));
+}
+
+TEST_F(IrConvertTest, StructSyncRejectsTwoLevelLinearPrivateOuterBase) {
+  set_input_file("two_level_priv_base.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct PublicRoot {
+      int* root_ptr;
+    };
+    struct MidChild : PublicRoot {
+      int mid_val;
+    };
+    struct PrivGrandChild : private MidChild {
+      int grand_val;
+    };
+    extern "C" void bad_two_level_priv(
+        PrivGrandChild* d [[clang::annotate("sandbox", "inout_ptr")]]
+                          [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "bad_two_level_priv"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("'::PublicRoot::root_ptr' is non-public")));
+}
+
+TEST_F(IrConvertTest, StructPointersRecordSandboxOpaqueFields) {
+  // `SANDBOX_OPAQUE_PTR` fields mark the struct pointer, also when they are in
+  // a nested record or in a C++ base, for plain buffers, pointers to struct
+  // arrays, struct syncs, and synced members. The code generator then starts
+  // `out_ptr` structs zeroed in the sandbox.
+  RecordAnnotations mixed_ann{
+      .name = "Mixed",
+      .member_annotations =
+          {
+              DataMemberAnnotations{
+                  .name = "handle",
+                  .ptr_dir = PointerDir::kSandboxOpaque,
+              },
+          },
+  };
+  set_input_file("opaque_fields.cc");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const Function func,
+      ConvertSnippetToIR(R"(
+    struct Mixed {
+      int value;
+      void* handle;
+    };
+    struct Outer {
+      Mixed inner;
+      int extra;
+    };
+    struct DerivedMixed : Mixed {
+      int extra;
+    };
+    struct Plain {
+      int value;
+    };
+    struct Holder {
+      Mixed* mixed;
+      Plain* plain;
+    };
+    extern "C" void init_all(
+        Mixed* mixed [[clang::annotate("sandbox", "out_ptr")]],
+        Outer* outer [[clang::annotate("sandbox", "out_ptr")]],
+        DerivedMixed* derived [[clang::annotate("sandbox", "out_ptr")]],
+        Mixed (*mixed_arr [[clang::annotate("sandbox", "out_ptr")]])[4],
+        Mixed* shallow [[clang::annotate("sandbox", "out_ptr")]]
+                       [[clang::annotate("sandbox", "shallow_struct_sync")]],
+        Holder* holder [[clang::annotate("sandbox", "inout_ptr")]]
+            [[clang::annotate("sandbox", "struct_sync", "b0",
+                              "{holder->mixed", "out_ptr}",
+                              "{holder->plain", "out_ptr}", "$")]],
+        Plain* plain [[clang::annotate("sandbox", "out_ptr")]]);
+  )",
+                         "init_all", {{"Mixed", mixed_ann}}));
+  ASSERT_EQ(func.parameters.size(), 7);
+  for (const Parameter& param : {func.parameters[0], func.parameters[1],
+                                 func.parameters[2], func.parameters[3]}) {
+    const auto* buf = param.As<BufferParam>();
+    ASSERT_NE(buf, nullptr) << param.name;
+    EXPECT_TRUE(buf->has_sandbox_opaque_fields) << param.name;
+  }
+  const auto* shallow = func.parameters[4].As<StructSyncParam>();
+  ASSERT_NE(shallow, nullptr);
+  EXPECT_TRUE(shallow->has_sandbox_opaque_fields);
+  EXPECT_THAT(shallow->unsynced_pointer_paths, ::testing::IsEmpty());
+  const auto* holder = func.parameters[5].As<StructSyncParam>();
+  ASSERT_NE(holder, nullptr);
+  ASSERT_EQ(holder->members.size(), 2);
+  EXPECT_EQ(holder->members[0].member_name, "mixed");
+  EXPECT_TRUE(holder->members[0].has_sandbox_opaque_fields);
+  EXPECT_EQ(holder->members[1].member_name, "plain");
+  EXPECT_FALSE(holder->members[1].has_sandbox_opaque_fields);
+  const auto* plain = func.parameters[6].As<BufferParam>();
+  ASSERT_NE(plain, nullptr);
+  EXPECT_FALSE(plain->has_sandbox_opaque_fields);
+}
+
+TEST_F(IrConvertTest, InferredStructSyncRejectsPointerFieldsOfBaseClasses) {
+  // Inferred syncs can only name fields of the record itself. Thus, a pointer
+  // field of a base class fails the parameter like an unannotated pointer
+  // field, instead of being scrubbed to nullptr by the struct sync.
+  const DataMemberAnnotations name_ann{
+      .name = "name",
+      .size_type = NullTerminated{},
+  };
+  RecordAnnotations sized_base_ann{
+      .name = "SizedBase",
+      .member_annotations =
+          {
+              DataMemberAnnotations{
+                  .name = "data",
+                  .size_type = ElemSizedBy{"len"},
+              },
+          },
+  };
+  set_input_file("inferred_sized_base.cc");
+  EXPECT_THAT(ConvertSnippetToIR(
+                  R"(
+    struct SizedBase {
+      int* data;
+      int len;
+    };
+    struct SizedDerived : SizedBase {
+      const char* name;
+    };
+    extern "C" void use_sized_derived(
+        SizedDerived* d [[clang::annotate("sandbox", "inout_ptr")]]);
+  )",
+                  "use_sized_derived",
+                  {{"SizedBase", sized_base_ann},
+                   {"SizedDerived",
+                    RecordAnnotations{.name = "SizedDerived",
+                                      .member_annotations = {name_ann}}}}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("base 'SizedBase' of 'SizedDerived'"),
+                             HasSubstr("field data of 'SizedBase'"))));
+
+  set_input_file("inferred_raw_base.cc");
+  EXPECT_THAT(ConvertSnippetToIR(
+                  R"(
+    struct RawBase {
+      int* raw;
+    };
+    struct RawDerived : RawBase {
+      const char* name;
+    };
+    extern "C" void use_raw_derived(
+        RawDerived* d [[clang::annotate("sandbox", "inout_ptr")]]);
+  )",
+                  "use_raw_derived",
+                  {{"RawDerived",
+                    RecordAnnotations{.name = "RawDerived",
+                                      .member_annotations = {name_ann}}}}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("base 'RawBase' of 'RawDerived'"),
+                             HasSubstr("field raw of 'RawBase'"))));
+
+  // SANDBOX_OPAQUE_PTR fields of a base are neither synchronized nor scrubbed,
+  // with inferred syncs and with SANDBOX_SHALLOW_SYNC.
+  RecordAnnotations opaque_base_ann{
+      .name = "OpaqueBase",
+      .member_annotations =
+          {
+              DataMemberAnnotations{
+                  .name = "handle",
+                  .ptr_dir = PointerDir::kSandboxOpaque,
+              },
+          },
+  };
+  set_input_file("inferred_opaque_base.cc");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const Function func,
+      ConvertSnippetToIR(
+          R"(
+    struct OpaqueBase {
+      void* handle;
+    };
+    struct OpaqueDerived : OpaqueBase {
+      const char* name;
+    };
+    extern "C" void use_opaque_derived(
+        OpaqueDerived* inferred [[clang::annotate("sandbox", "inout_ptr")]],
+        OpaqueDerived* shallow
+            [[clang::annotate("sandbox", "inout_ptr")]]
+            [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+          "use_opaque_derived",
+          {{"OpaqueBase", opaque_base_ann},
+           {"OpaqueDerived",
+            RecordAnnotations{.name = "OpaqueDerived",
+                              .member_annotations = {name_ann}}}}));
+  ASSERT_EQ(func.parameters.size(), 2);
+  const auto* inferred = func.parameters[0].As<StructSyncParam>();
+  ASSERT_NE(inferred, nullptr);
+  ASSERT_EQ(inferred->members.size(), 1);
+  EXPECT_EQ(inferred->members[0].member_name, "name");
+  EXPECT_THAT(inferred->unsynced_pointer_paths, ::testing::IsEmpty());
+  const auto* shallow = func.parameters[1].As<StructSyncParam>();
+  ASSERT_NE(shallow, nullptr);
+  EXPECT_THAT(shallow->unsynced_pointer_paths, ::testing::ElementsAre("name"));
+}
+
+TEST_F(IrConvertTest, StructSyncRejectsReferenceFields) {
+  // The generated code cannot set a reference to nullptr. Thus, the struct copy
+  // would send the host address of a reference field to the sandboxee.
+  set_input_file("shallow_ref.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct RefBox {
+      int& ref;
+      int value;
+    };
+    extern "C" void use_ref_box(
+        RefBox* b [[clang::annotate("sandbox", "in_ptr")]]
+                  [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "use_ref_box"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("field 'ref' has reference type"),
+                             HasSubstr("cannot be scrubbed"))));
+
+  set_input_file("explicit_nested_ref.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct NestedRef {
+      int& ref;
+    };
+    struct RefSync {
+      int* data;
+      NestedRef nested;
+    };
+    extern "C" void use_ref_sync(
+        RefSync* s [[clang::annotate("sandbox", "inout_ptr")]]
+                   [[clang::annotate("sandbox", "struct_sync", "L1",
+                                     "{s->data", "inout_ptr}", "$")]]);
+  )",
+                                 "use_ref_sync"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("field 'nested.ref' has reference type")));
+
+  // A reference field is rejected also when it is marked SANDBOX_OPAQUE_PTR,
+  // with and without struct sync.
+  RecordAnnotations opaque_ref_ann{
+      .name = "OpaqueRef",
+      .member_annotations =
+          {
+              DataMemberAnnotations{
+                  .name = "ref",
+                  .ptr_dir = PointerDir::kSandboxOpaque,
+              },
+          },
+  };
+  constexpr absl::string_view kOpaqueRef = R"(
+    struct OpaqueRef {
+      int& ref;
+    };
+  )";
+  set_input_file("opaque_ref_shallow.cc");
+  EXPECT_THAT(
+      ConvertSnippetToIR(absl::StrCat(kOpaqueRef, R"(
+    extern "C" void use_opaque_ref(
+        OpaqueRef* r [[clang::annotate("sandbox", "in_ptr")]]
+                     [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )"),
+                         "use_opaque_ref", {{"OpaqueRef", opaque_ref_ann}}),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("field 'ref' has reference type")));
+  set_input_file("opaque_ref_plain.cc");
+  EXPECT_THAT(ConvertSnippetToIR(absl::StrCat(kOpaqueRef, R"(
+    extern "C" void use_opaque_ref_plain(
+        OpaqueRef* r [[clang::annotate("sandbox", "in_ptr")]]);
+  )"),
+                                 "use_opaque_ref_plain",
+                                 {{"OpaqueRef", opaque_ref_ann}}),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("field ref of 'OpaqueRef': 'int &' is a "
+                                 "reference")));
+}
+
+TEST_F(IrConvertTest,
+       StructSyncOutRejectsUnnameableOpaqueFieldsWithCallerBuffers) {
+  // An `out_ptr` struct with caller-allocated member buffers starts as a copy
+  // of the caller's struct. Generated code zeroes its SANDBOX_OPAQUE_PTR fields
+  // by name, so a field that it cannot name is rejected.
+  const DataMemberAnnotations buf_ann{
+      .name = "buf",
+      .size_type = ElemSizedBy{"len"},
+  };
+  const absl::flat_hash_map<std::string, RecordAnnotations> annotations = {
+      {"Handles",
+       RecordAnnotations{
+           .name = "Handles",
+           .member_annotations = {buf_ann,
+                                  DataMemberAnnotations{
+                                      .name = "handles",
+                                      .ptr_dir = PointerDir::kSandboxOpaque}},
+       }},
+      {"Handle",
+       RecordAnnotations{
+           .name = "Handle",
+           .member_annotations = {buf_ann,
+                                  DataMemberAnnotations{
+                                      .name = "handle",
+                                      .ptr_dir = PointerDir::kSandboxOpaque}},
+       }},
+  };
+  constexpr absl::string_view kCode = R"(
+    struct Handles {
+      char* buf;
+      int len;
+      void* handles[2];
+    };
+    struct Handle {
+      char* buf;
+      int len;
+      void* handle;
+    };
+    extern "C" void read_handles(
+        Handles* out [[clang::annotate("sandbox", "out_ptr")]]
+        [[clang::annotate("sandbox", "struct_sync", "binding_1",
+                          "{out->buf", "out_ptr}", "$")]]);
+    extern "C" void update_handles(
+        Handles* io [[clang::annotate("sandbox", "inout_ptr")]]
+        [[clang::annotate("sandbox", "struct_sync", "binding_2",
+                          "{io->buf", "inout_ptr}", "$")]]);
+    extern "C" void read_handle(
+        Handle* out [[clang::annotate("sandbox", "out_ptr")]]
+        [[clang::annotate("sandbox", "struct_sync", "binding_3",
+                          "{out->buf", "out_ptr}", "$")]]);
+  )";
+  set_input_file("opaque_array_out.cc");
+  EXPECT_THAT(ConvertSnippetToIR(kCode, "read_handles", annotations),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       AllOf(HasSubstr("SANDBOX_OPAQUE_PTR field 'handles'"),
+                             HasSubstr("cannot be zeroed"))));
+  // An `inout_ptr` struct passes the caller's values on purpose.
+  set_input_file("opaque_array_inout.cc");
+  EXPECT_THAT(ConvertSnippetToIR(kCode, "update_handles", annotations), IsOk());
+  // Generated code can name this field, so it zeroes it.
+  set_input_file("opaque_named_out.cc");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const Function func,
+      ConvertSnippetToIR(kCode, "read_handle", annotations));
+  ASSERT_EQ(func.parameters.size(), 1);
+  const auto* sync_param = func.parameters[0].As<StructSyncParam>();
+  ASSERT_NE(sync_param, nullptr);
+  EXPECT_THAT(sync_param->sandbox_opaque_paths,
+              ::testing::ElementsAre("handle"));
+}
+
 TEST_F(IrConvertTest, UnionSoundnessAndAnonymousNestedRecordValidation) {
   // Union with SANDBOX_OPAQUE_PTR + scalar arm is safe (raw untrusted bytes).
   RecordAnnotations safe_union{
@@ -5036,6 +5828,20 @@ TEST_F(IrConvertTest, UnionSoundnessAndAnonymousNestedRecordValidation) {
         BadSyncedUnion* u [[clang::annotate("sandbox", "inout_ptr")]]);
   )",
                                  "use_bad_union"),
+              StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("union")));
+
+  // Union with unannotated raw pointer arm is rejected even under shallow sync.
+  set_input_file("raw_ptr_union.cc");
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    union RawPtrUnion {
+      int* ptr;
+      int val;
+    };
+    extern "C" void shallow_bad_union(
+        RawPtrUnion* u [[clang::annotate("sandbox", "inout_ptr")]]
+                       [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                                 "shallow_bad_union"),
               StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("union")));
 
   // Anonymous nested struct/union with sandbox annotations is rejected.
