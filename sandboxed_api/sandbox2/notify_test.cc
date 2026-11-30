@@ -252,6 +252,23 @@ TEST_P(NotifyTest, TraceActionErrno) {
   EXPECT_THAT(result.reason_code(), Eq(ENOSYS));
 }
 
+#if defined(__x86_64__)
+TEST_P(NotifyTest, DisallowPersonalityWithUpperSyscallBits) {
+  const std::string path = GetTestSourcePath("sandbox2/testcases/personality");
+  std::vector<std::string> args = {path, "set_upper_bits"};
+  Sandbox2 s2(
+      std::make_unique<Executor>(path, args), NotifyTestcasePolicy(path),
+      std::make_unique<PersonalityNewNotify>(Notify::TraceAction::kDeny));
+  ASSERT_THAT(SetUpSandbox(&s2), IsOk());
+  auto result = s2.Run();
+
+  ASSERT_THAT(result.final_status(), Eq(Result::VIOLATION));
+  EXPECT_THAT(result.reason_code(), Eq(Result::VIOLATION_SYSCALL));
+  ASSERT_TRUE(result.GetSyscall() != nullptr);
+  EXPECT_THAT(result.GetSyscall()->nr(), Eq(__NR_personality));
+}
+#endif  // defined(__x86_64__)
+
 TEST_P(NotifyTest, InspectAfterSyscall) {
   if (GetParam()) {
     GTEST_SKIP() << "Skipping InspectAfterSyscall test because continue is not "

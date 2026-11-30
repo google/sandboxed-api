@@ -199,7 +199,10 @@ absl::Status Regs::SkipSyscallReturnValue(uintptr_t value) {
 Syscall Regs::ToSyscall(sapi::cpu::Architecture syscall_arch) const {
 #if defined(SAPI_X86_64)
   if (ABSL_PREDICT_TRUE(syscall_arch == sapi::cpu::kX8664)) {
-    auto syscall = user_regs_.orig_rax;
+    // On x86_64, both seccomp_data.nr (syscall_get_nr) and do_syscall_64 treat
+    // orig_rax as a signed 32-bit int, ignoring the upper 32 bits.
+    const uint64_t syscall =
+        static_cast<int64_t>(static_cast<int32_t>(user_regs_.orig_rax));
     Syscall::Args args = {user_regs_.rdi, user_regs_.rsi, user_regs_.rdx,
                           user_regs_.r10, user_regs_.r8,  user_regs_.r9};
     auto sp = user_regs_.rsp;
@@ -207,7 +210,8 @@ Syscall Regs::ToSyscall(sapi::cpu::Architecture syscall_arch) const {
     return Syscall(syscall_arch, syscall, args, pid_, sp, ip);
   }
   if (syscall_arch == sapi::cpu::kX86) {
-    auto syscall = user_regs_.orig_rax & 0xFFFFFFFF;
+    const uint64_t syscall =
+        static_cast<int64_t>(static_cast<int32_t>(user_regs_.orig_rax));
     Syscall::Args args = {
         user_regs_.rbx & 0xFFFFFFFF, user_regs_.rcx & 0xFFFFFFFF,
         user_regs_.rdx & 0xFFFFFFFF, user_regs_.rsi & 0xFFFFFFFF,
@@ -243,9 +247,9 @@ Syscall Regs::ToSyscall(sapi::cpu::Architecture syscall_arch) const {
     // NT_ARM_SYSTEM_CALL will be cleared already on newer kernels on process
     // exit. Assume non-compat syscall and take the syscall number from x8 in
     // such situation.
-    auto syscall_nr = syscall_number_ == static_cast<uintptr_t>(-1)
-                          ? user_regs_.regs[8]
-                          : syscall_number_;
+    const int syscall_nr = syscall_number_ == -1
+                               ? static_cast<int>(user_regs_.regs[8])
+                               : syscall_number_;
     return Syscall(syscall_arch, syscall_nr, args, pid_, sp, ip);
   }
 #elif defined(SAPI_ARM)

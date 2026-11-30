@@ -23,7 +23,13 @@
 
 int main(int argc, char* argv[]) {
   errno = 0;
-  syscall(__NR_personality, uintptr_t{1}, uintptr_t{2}, uintptr_t{3},
-          uintptr_t{4}, uintptr_t{5}, uintptr_t{6});
+  intptr_t sysno = __NR_personality;
+#if INTPTR_MAX == INT64_MAX
+  if (argc > 1) {
+    sysno = static_cast<intptr_t>((uint64_t{1} << 32) | __NR_personality);
+  }
+#endif
+  syscall(sysno, uintptr_t{1}, uintptr_t{2}, uintptr_t{3}, uintptr_t{4},
+          uintptr_t{5}, uintptr_t{6});
   return errno;
 }
