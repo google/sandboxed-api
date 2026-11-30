@@ -18,6 +18,7 @@
 #ifndef SANDBOXED_API_SANDBOX2_UTIL_H_
 #define SANDBOXED_API_SANDBOX2_UTIL_H_
 
+#include <signal.h>
 #include <sys/types.h>
 
 #include <cstddef>
@@ -178,6 +179,15 @@ absl::StatusOr<std::string> ReadCPathFromPid(pid_t pid, uintptr_t ptr);
 // Wrapper for execveat(2).
 int Execveat(int dirfd, const char* pathname, const char* const argv[],
              const char* const envp[], int flags, uintptr_t extra_arg = 0);
+
+// Wrapper for pidfd_open(2). Returns a pidfd (O_CLOEXEC) for `pid`, or -1 on
+// error with errno set.
+int PidfdOpen(pid_t pid, uint32_t flags = 0);
+
+// Wrapper for pidfd_send_signal(2). Sends `sig` to the process referred to by
+// `pidfd`, or returns -1 on error with errno set.
+int PidfdSendSignal(int pidfd, int sig, siginfo_t* info = nullptr,
+                    uint32_t flags = 0);
 
 // Returns true if the current process is running inside Sandbox2.
 absl::StatusOr<bool> IsRunningInSandbox2();

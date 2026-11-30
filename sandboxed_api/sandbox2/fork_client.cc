@@ -16,6 +16,7 @@
 
 #include <sys/types.h>
 
+#include <cerrno>
 #include <optional>
 #include <string>
 #include <utility>
@@ -25,18 +26,33 @@
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "absl/synchronization/mutex.h"
 #include "sandboxed_api/sandbox2/comms.h"
 #include "sandboxed_api/sandbox2/flags.h"
 #include "sandboxed_api/sandbox2/forkserver.pb.h"
 #include "sandboxed_api/sandbox2/setup_latency_breakdown.h"
+#include "sandboxed_api/sandbox2/util.h"
 #include "sandboxed_api/util/fileops.h"
 
 namespace sandbox2 {
 namespace {
 
 using ::sapi::file_util::fileops::FDCloser;
+
+absl::StatusOr<FDCloser> OpenPidfd(pid_t pid) {
+  int fd = util::PidfdOpen(pid, 0);
+  if (fd < 0) {
+    if (errno == ESRCH) {
+      VLOG(1) << "Process " << pid << " already exited before pidfd_open()";
+      return FDCloser();
+    }
+    return absl::ErrnoToStatus(errno,
+                               absl::StrCat("pidfd_open(", pid, ") failed"));
+  }
+  return FDCloser(fd);
+}
 
 void ReportLatency(const SetupLatencyBreakdown& latency_breakdown) {
   if (!absl::GetFlag(FLAGS_sandbox2_log_setup_latency_breakdown)) {
@@ -160,12 +176,18 @@ absl::StatusOr<SandboxeeProcess> ForkClient::PendingRequest::Finalize(
       return absl::InternalError(
           "Receiving init PID from the ForkServer failed");
     }
+    if (process.init_pid > 0) {
+      ABSL_ASSIGN_OR_RETURN(process.init_pidfd, OpenPidfd(process.init_pid));
+    }
   }
 
   // Receive sandboxee process ID.
   if (!setup_comms_.RecvCreds(&process.main_pid, nullptr, nullptr)) {
     return absl::InternalError(
         "Receiving sandboxee PID from the ForkServer failed");
+  }
+  if (process.main_pid > 0) {
+    ABSL_ASSIGN_OR_RETURN(process.main_pidfd, OpenPidfd(process.main_pid));
   }
 
   // Receive setup latency tracer data and report it.

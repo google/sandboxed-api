@@ -711,6 +711,7 @@ target_link_libraries(sandbox2_fork_client
           sandbox2::forkserver_proto
           sandbox2::namespace
           sandbox2::setup_latency_breakdown
+          sandbox2::util
   PUBLIC absl::core_headers
          absl::status_macros
          absl::statusor

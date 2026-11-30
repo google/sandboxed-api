@@ -768,6 +768,7 @@ cc_library(
         ":flags",
         ":forkserver_cc_proto",
         ":setup_latency_breakdown",
+        ":util",
         "//sandboxed_api/util:fileops",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/flags:flag",

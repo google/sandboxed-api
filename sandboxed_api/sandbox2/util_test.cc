@@ -20,9 +20,11 @@
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <cerrno>
 #include <csignal>
 #include <cstdint>
 #include <cstdlib>
@@ -560,6 +562,40 @@ TEST(UtilTest, GetPtraceEventName) {
               Eq("PTRACE_EVENT_SECCOMP"));
   EXPECT_THAT(GetPtraceEventName(PTRACE_EVENT_STOP), Eq("PTRACE_EVENT_STOP"));
   EXPECT_THAT(GetPtraceEventName(999), HasSubstr("UNKNOWN"));
+}
+
+TEST(UtilTest, PidfdOpenAndSendSignal) {
+  int self_fd = PidfdOpen(getpid());
+  ASSERT_THAT(self_fd, Gt(-1));
+  sapi::file_util::fileops::FDCloser self_pidfd(self_fd);
+  EXPECT_THAT(PidfdSendSignal(self_pidfd.get(), 0), Eq(0));
+
+  int pfds[2];
+  ASSERT_THAT(pipe(pfds), Eq(0));
+  pid_t child = ForkWithFlags(SIGCHLD);
+  ASSERT_THAT(child, Ne(-1));
+  if (child == 0) {
+    close(pfds[1]);
+    char c = 0;
+    (void)read(pfds[0], &c, 1);
+    _exit(EXIT_SUCCESS);
+  }
+  close(pfds[0]);
+  sapi::file_util::fileops::FDCloser write_end(pfds[1]);
+
+  int child_fd = PidfdOpen(child);
+  ASSERT_THAT(child_fd, Gt(-1));
+  sapi::file_util::fileops::FDCloser child_pidfd(child_fd);
+
+  ASSERT_THAT(PidfdSendSignal(child_pidfd.get(), SIGKILL), Eq(0));
+  int status = 0;
+  ASSERT_THAT(TEMP_FAILURE_RETRY(waitpid(child, &status, 0)), Eq(child));
+  EXPECT_THAT(WIFSIGNALED(status), IsTrue());
+  EXPECT_THAT(WTERMSIG(status), Eq(SIGKILL));
+
+  errno = 0;
+  EXPECT_THAT(PidfdSendSignal(child_pidfd.get(), 0), Eq(-1));
+  EXPECT_THAT(errno, Eq(ESRCH));
 }
 
 }  // namespace

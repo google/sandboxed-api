@@ -17,6 +17,7 @@
 #include <fcntl.h>
 #include <linux/limits.h>
 #include <sched.h>
+#include <signal.h>
 #include <spawn.h>
 #include <sys/ptrace.h>
 #include <sys/resource.h>
@@ -58,6 +59,16 @@
 #include "sandboxed_api/util/fileops.h"
 #include "sandboxed_api/util/path.h"
 #include "sandboxed_api/util/raw_logging.h"
+
+#ifndef __NR_pidfd_send_signal
+// Same syscall number across mainstream Linux architectures.
+#define __NR_pidfd_send_signal 424
+#endif
+
+#ifndef __NR_pidfd_open
+// Same syscall number across mainstream Linux architectures.
+#define __NR_pidfd_open 434
+#endif
 
 namespace sandbox2 {
 namespace util {
@@ -672,6 +683,15 @@ int Execveat(int dirfd, const char* pathname, const char* const argv[],
     ResetCoverageData();
   }
   return res;
+}
+
+int PidfdOpen(pid_t pid, uint32_t flags) {
+  return static_cast<int>(Syscall(__NR_pidfd_open, pid, flags));
+}
+
+int PidfdSendSignal(int pidfd, int sig, siginfo_t* info, uint32_t flags) {
+  return static_cast<int>(Syscall(__NR_pidfd_send_signal, pidfd, sig,
+                                  reinterpret_cast<uintptr_t>(info), flags));
 }
 
 absl::StatusOr<bool> IsRunningInSandbox2() {

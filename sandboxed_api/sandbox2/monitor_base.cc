@@ -175,9 +175,9 @@ void MonitorBase::Launch() {
 
   absl::Cleanup process_cleanup = [this] {
     if (process_.init_pid > 0) {
-      kill(process_.init_pid, SIGKILL);
+      KillProcess(process_.init_pid, process_.init_pidfd.get());
     } else if (process_.main_pid > 0) {
-      kill(process_.main_pid, SIGKILL);
+      KillProcess(process_.main_pid, process_.main_pidfd.get());
     }
   };
   absl::Cleanup monitor_done = [this] { OnDone(); };
@@ -551,6 +551,22 @@ bool MonitorBase::ShouldCollectStackTrace(Result::StatusEnum status) const {
       return policy_->collect_stacktrace_on_exit_;
     default:
       return false;
+  }
+}
+
+void MonitorBase::KillProcess(pid_t pid, int pidfd) {
+  if (pidfd < 0) {
+    VLOG(1) << "Skipping SIGKILL for PID " << pid
+            << " (no pidfd; process already exited)";
+    return;
+  }
+  VLOG(1) << "Sending SIGKILL to PID " << pid << " via pidfd";
+  if (util::PidfdSendSignal(pidfd, SIGKILL) != 0) {
+    if (errno == ESRCH) {
+      VLOG(1) << "Process " << pid << " already dead";
+    } else {
+      PLOG(ERROR) << "Could not send SIGKILL via pidfd to PID " << pid;
+    }
   }
 }
 

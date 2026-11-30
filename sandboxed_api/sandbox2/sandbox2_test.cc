@@ -15,6 +15,8 @@
 #include "sandboxed_api/sandbox2/sandbox2.h"
 
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/types.h>
 #include <sys/wait.h>
 #include <syscall.h>
 #include <unistd.h>
@@ -1093,6 +1095,72 @@ TEST_P(Sandbox2Test, DumpStackTrace) {
   EXPECT_THAT(result.reason_code(), Eq(0));
 }
 
+class ScopedPidfd {
+ public:
+  explicit ScopedPidfd(int fd = -1) : fd_(fd) {}
+  ~ScopedPidfd() {
+    if (fd_ >= 0) {
+      close(fd_);
+    }
+  }
+  ScopedPidfd(const ScopedPidfd&) = delete;
+  ScopedPidfd& operator=(const ScopedPidfd&) = delete;
+
+  void Reset(int fd) {
+    if (fd_ >= 0) {
+      close(fd_);
+    }
+    fd_ = fd;
+  }
+
+  int get() const { return fd_; }
+
+  bool WaitForExit(int timeout_ms) const {
+    if (fd_ < 0) {
+      return false;
+    }
+    pollfd pfd = {.fd = fd_, .events = POLLIN};
+    int ret = TEMP_FAILURE_RETRY(poll(&pfd, 1, timeout_ms));
+    return ret == 1 && (pfd.revents & POLLIN) != 0;
+  }
+
+ private:
+  int fd_ = -1;
+};
+
+class PidfdCaptureNotify : public Notify {
+ public:
+  PidfdCaptureNotify(Sandbox2** sandbox_ptr, bool allow_start,
+                     ScopedPidfd* init_pidfd, ScopedPidfd* main_pidfd)
+      : sandbox_ptr_(sandbox_ptr),
+        allow_start_(allow_start),
+        init_pidfd_(init_pidfd),
+        main_pidfd_(main_pidfd) {}
+
+  bool EventStarted(pid_t pid, Comms* comms) override {
+    main_pidfd_->Reset(util::PidfdOpen(pid));
+    if (*sandbox_ptr_ != nullptr && (*sandbox_ptr_)->init_pid() > 0) {
+      init_pidfd_->Reset(util::PidfdOpen((*sandbox_ptr_)->init_pid()));
+    }
+    return allow_start_;
+  }
+
+ private:
+  Sandbox2** sandbox_ptr_;
+  bool allow_start_;
+  ScopedPidfd* init_pidfd_;
+  ScopedPidfd* main_pidfd_;
+};
+
+void ExpectProcessExited(const ScopedPidfd& pidfd) {
+  ASSERT_THAT(pidfd.get(), Gt(-1));
+  bool exited = pidfd.WaitForExit(/*timeout_ms=*/2000);
+  if (!exited) {
+    util::PidfdSendSignal(pidfd.get(), SIGKILL);
+  }
+  EXPECT_THAT(exited, IsTrue());
+}
+
 TEST_P(Sandbox2Test, FailsOnInvalidLimits) {
   const std::string path = GetTestSourcePath("sandbox2/testcases/minimal");
   std::vector<std::string> args = {path};
@@ -1101,11 +1169,67 @@ TEST_P(Sandbox2Test, FailsOnInvalidLimits) {
       rlimit64{.rlim_cur = RLIM_INFINITY, .rlim_max = 1024 * 1024 * 1024});
   SAPI_ASSERT_OK_AND_ASSIGN(auto policy,
                             CreateDefaultTestPolicy(path).TryBuild());
-  Sandbox2 sandbox(std::move(executor), std::move(policy));
+  ScopedPidfd init_pidfd;
+  ScopedPidfd main_pidfd;
+  Sandbox2* sandbox_ptr = nullptr;
+  Sandbox2 sandbox(
+      std::move(executor), std::move(policy),
+      std::make_unique<PidfdCaptureNotify>(&sandbox_ptr, /*allow_start=*/true,
+                                           &init_pidfd, &main_pidfd));
+  sandbox_ptr = &sandbox;
   ASSERT_THAT(SetUpSandbox(&sandbox), IsOk());
   auto result = sandbox.Run();
   EXPECT_THAT(result.final_status(), Eq(Result::SETUP_ERROR));
   EXPECT_THAT(result.reason_code(), Eq(Result::FAILED_LIMITS));
+  ExpectProcessExited(init_pidfd);
+  ExpectProcessExited(main_pidfd);
+}
+
+TEST(Sandbox2Test, AbortOnStartKillsInitAndSandboxee) {
+  const std::string path = GetTestSourcePath("sandbox2/testcases/sleep");
+  std::vector<std::string> args = {path};
+  auto executor = std::make_unique<Executor>(path, args);
+  executor->set_enable_sandbox_before_exec(false);
+  SAPI_ASSERT_OK_AND_ASSIGN(auto policy,
+                            CreateDefaultPermissiveTestPolicy(path).TryBuild());
+  ScopedPidfd init_pidfd;
+  ScopedPidfd main_pidfd;
+  Sandbox2* sandbox_ptr = nullptr;
+  Sandbox2 sandbox(
+      std::move(executor), std::move(policy),
+      std::make_unique<PidfdCaptureNotify>(&sandbox_ptr, /*allow_start=*/false,
+                                           &init_pidfd, &main_pidfd));
+  sandbox_ptr = &sandbox;
+  auto result = sandbox.Run();
+  EXPECT_THAT(result.final_status(), Eq(Result::SETUP_ERROR));
+  EXPECT_THAT(result.reason_code(), Eq(Result::FAILED_NOTIFY));
+  ExpectProcessExited(init_pidfd);
+  ExpectProcessExited(main_pidfd);
+}
+
+TEST(Sandbox2Test, AbortOnStartKillsSandboxeeWithoutNamespaces) {
+  const std::string path = GetTestSourcePath("sandbox2/testcases/sleep");
+  std::vector<std::string> args = {path};
+  auto executor = std::make_unique<Executor>(path, args);
+  executor->set_enable_sandbox_before_exec(false);
+  SAPI_ASSERT_OK_AND_ASSIGN(auto policy,
+                            PolicyBuilder()
+                                .DefaultAction(AllowAllSyscalls())
+                                .DisableNamespaces(NamespacesToken())
+                                .TryBuild());
+  ScopedPidfd init_pidfd;
+  ScopedPidfd main_pidfd;
+  Sandbox2* sandbox_ptr = nullptr;
+  Sandbox2 sandbox(
+      std::move(executor), std::move(policy),
+      std::make_unique<PidfdCaptureNotify>(&sandbox_ptr, /*allow_start=*/false,
+                                           &init_pidfd, &main_pidfd));
+  sandbox_ptr = &sandbox;
+  auto result = sandbox.Run();
+  EXPECT_THAT(result.final_status(), Eq(Result::SETUP_ERROR));
+  EXPECT_THAT(result.reason_code(), Eq(Result::FAILED_NOTIFY));
+  EXPECT_THAT(init_pidfd.get(), Eq(-1));
+  ExpectProcessExited(main_pidfd);
 }
 
 class LowerLimitNotify : public Notify {

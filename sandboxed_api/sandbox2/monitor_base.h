@@ -126,6 +126,10 @@ class MonitorBase {
   // Whether a stack trace should be collected given the current status
   bool ShouldCollectStackTrace(Result::StatusEnum status) const;
 
+  // Kills `pid` with SIGKILL via `pidfd` (pidfd_send_signal) to avoid signaling
+  // a recycled PID. No-op when `pidfd` is invalid (process already exited).
+  static void KillProcess(pid_t pid, int pidfd);
+
   // Gets stack trace.
   absl::StatusOr<std::vector<std::string>> GetStackTrace(const Regs* regs);
 

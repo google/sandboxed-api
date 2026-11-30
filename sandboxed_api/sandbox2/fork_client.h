@@ -31,7 +31,9 @@ namespace sandbox2 {
 
 struct SandboxeeProcess {
   pid_t init_pid = -1;
+  sapi::file_util::fileops::FDCloser init_pidfd;
   pid_t main_pid = -1;
+  sapi::file_util::fileops::FDCloser main_pidfd;
   sapi::file_util::fileops::FDCloser status_fd;
 };
 
