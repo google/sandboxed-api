@@ -75,6 +75,15 @@
 #define SHM_EXEC 0100000
 #endif
 
+// Kernel headers before Linux 5.3 do not define __NR_clone3. Define it anyway,
+// so that the default policy always makes clone3 fail with ENOSYS: glibc 2.34
+// and later try clone3 first when they create a thread, and use clone only
+// after ENOSYS. clone3 has the same number on all architectures that Sandbox2
+// supports (see syscall_defs.cc).
+#ifndef __NR_clone3
+#define __NR_clone3 435
+#endif
+
 namespace sandbox2 {
 
 // The final policy is the concatenation of:
@@ -263,11 +272,12 @@ std::vector<sock_filter> Policy::GetDefaultPolicy(
       kNewNamespacesFlags | (user_notif ? 0 : CLONE_UNTRACED);
   policy.insert(policy.end(),
                 {
-#ifdef __NR_clone3
-                    // Disallow clone3. Errno instead of DENY so that libraries
-                    // can fallback to regular clone/clone2.
+                    // Disallow clone3. Its flags are in memory (struct
+                    // clone_args), so seccomp-bpf cannot check them for the
+                    // unsafe flags that are rejected for clone below. Errno
+                    // instead of DENY so that libraries can fallback to regular
+                    // clone/clone2.
                     JEQ32(__NR_clone3, ERRNO(ENOSYS)),
-#endif
                     // Disallow clone3 and clone with unsafe flags.  This uses
                     // LOAD_SYSCALL_NR from above.
                     JNE32(__NR_clone, JUMP(&l, past_clone_unsafe_l)),

@@ -31,6 +31,7 @@
 #include "absl/log/check.h"
 #include "absl/status/status_matchers.h"
 #include "absl/strings/match.h"
+#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/types/span.h"
 #include "sandboxed_api/config.h"
@@ -633,6 +634,21 @@ TEST_P(PolicyTest, SpeculativeStoreBypassAllowed) {
 
 PolicyBuilder PolicyTestcasePolicyBuilder() {
   return MinimalTestcasePolicyBuilder().AllowWrite();
+}
+
+// Test that clone3(2) fails with ENOSYS, so that glibc can fall back to
+// clone(2). The default policy must contain this rule also when the build
+// headers do not define __NR_clone3.
+TEST_P(PolicyTest, Clone3FailsWithEnosys) {
+  SKIP_SANITIZERS;
+  std::unique_ptr<Sandbox2> s2 = CreateTestSandbox(
+      // Calls TestSyscall(435 /* clone3 */, 0, ENOSYS).
+      {"policy", "13", "435", "0", absl::StrCat(ENOSYS)},
+      PolicyTestcasePolicyBuilder());
+  Result result = s2->Run();
+
+  ASSERT_THAT(result.final_status(), Eq(Result::OK));
+  EXPECT_THAT(result.reason_code(), Eq(0));
 }
 
 TEST_P(PolicyTest, OverridableBlockSyscallWithErrnoWorks) {
