@@ -231,6 +231,33 @@
 // `context` object (see SANDBOX_BIND_SIZE).
 // We allow simple expressions involving binding names prefixed with '$'
 // (e.g., simply "$binding_name", or "2 * param * $binding_name").
+//
+// For integer handles, make the context key with
+// `sapi::lwbox::ContextKey(handle)` or, for a pair of handles such as NetCDF's
+// `(ncid, varid)`, with `sapi::lwbox::CompositeKey(a, b)` (both in
+// `lwbox_runtime.h`). Use the same key in SANDBOX_BIND_SIZE and in the
+// sized-by-binding annotation. `sapi::lwbox::Product(counts, ndims)` multiplies
+// dimension counts with overflow checks.
+//
+// `ContextKey` accepts handles in [0, 2^61), and `CompositeKey` accepts two
+// handles in [0, 2^30). Other values CHECK-fail. SANDBOX_BIND_SIZE evaluates
+// its key after every call, also after a failed call, so a negative error
+// handle aborts the host. For example:
+//
+//   SANDBOX_BIND_SIZE(sapi::lwbox::CompositeKey(ncid, varid), elem_count,
+//                     sapi::lwbox::Product(counts, ndims))
+//   int def_slab(int ncid, int varid,
+//                const size_t* counts SANDBOX_IN_PTR
+//                    SANDBOX_ELEM_SIZED_BY(ndims),
+//                size_t ndims);
+//
+//   int get_slab(int ncid, int varid,
+//                int* data SANDBOX_OUT_PTR SANDBOX_ELEM_SIZED_BY_BINDING(
+//                    sapi::lwbox::CompositeKey(ncid, varid), $elem_count));
+//
+// Both sized-by-binding annotations also work on SANDBOX_ANNOTATE_STRUCT
+// fields. There, the context and binding expressions can name sibling fields.
+// They cannot be combined with SANDBOX_LIFETIME_MALLOC on the same field.
 #define SANDBOX_BYTE_SIZED_BY_BINDING(context, binding_expr)  \
   [[clang::annotate("sandbox", "sized_by_binding",            \
                     SANDBOX_INTERNAL_STRINGIFY_NEST(context), \
@@ -255,6 +282,13 @@
 //
 // One may omit irrelevant struct data members. However, the members that are
 // copied over must have the same names and types as in the original struct.
+//
+// Arrays of annotated structs work when the pointer is sized with
+// SANDBOX_ELEM_SIZED_BY, SANDBOX_BYTE_SIZED_BY, or a sized-by-binding
+// annotation, but not with a sized-by-outparam annotation or a `*n` count.
+// Their pointer and callback members are synced for each element. By-value
+// sub-struct fields are synced recursively. Size expressions name fields of the
+// same (sub-)struct.
 //
 // Annotate struct-level invariants that hold across call sites (member sizes,
 // `SANDBOX_OPAQUE_PTR`, `SANDBOX_LIFETIME_MALLOC`, or callback typedefs), not
@@ -600,7 +634,9 @@
 // (`OUT`) on the host after the call.
 //
 // Current limitations:
-// - Only single-layer dereferencing is supported in access paths.
+// - Access paths dereference only the struct pointer itself. They can continue
+//   into by-value sub-structs (`p->inner.data`), but not through another
+//   pointer (`p->next->data`).
 // - Pointers are assumed to be host-allocated and non-aliasing.
 // - Access paths can only name fields of the struct itself, not fields of its
 //   C++ base classes.
