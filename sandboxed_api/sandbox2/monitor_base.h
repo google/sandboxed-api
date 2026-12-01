@@ -107,6 +107,10 @@ class MonitorBase {
 
   void OnDone();
 
+  // Joins the network proxy thread and destroys the server. Subclasses must
+  // call this in their destructor before subclass members are destroyed.
+  void DestroyNetworkProxyServer();
+
   // Sends a message to the client that we're ready to monitor it.
   // The message contains the monitor type and final sandboxee mode flags
   // (currently only flag to allow speculation for the seccomped process).

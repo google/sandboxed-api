@@ -150,14 +150,13 @@ MonitorBase::MonitorBase(Executor* executor, Policy* policy, Notify* notify,
 }
 
 MonitorBase::~MonitorBase() {
+  DCHECK(!network_proxy_thread_.IsJoinable());
+  DCHECK(network_proxy_server_ == nullptr);
   if (!comms_fd_dev_.empty()) {
     std::remove(comms_fd_dev_.c_str());
   }
   if (log_file_) {
     std::fclose(log_file_);
-  }
-  if (network_proxy_thread_.IsJoinable()) {
-    network_proxy_thread_.Join();
   }
 }
 
@@ -532,6 +531,13 @@ void MonitorBase::EnableNetworkProxyServer() {
   network_proxy_thread_ =
       sapi::Thread(network_proxy_server_.get(), &NetworkProxyServer::Run,
                    "NetworkProxyServer");
+}
+
+void MonitorBase::DestroyNetworkProxyServer() {
+  if (network_proxy_thread_.IsJoinable()) {
+    network_proxy_thread_.Join();
+  }
+  network_proxy_server_.reset();
 }
 
 bool MonitorBase::ShouldCollectStackTrace(Result::StatusEnum status) const {

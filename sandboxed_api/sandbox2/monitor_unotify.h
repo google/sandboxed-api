@@ -37,7 +37,10 @@ class UnotifyMonitor : public MonitorBase {
  public:
   UnotifyMonitor(Executor* executor, Policy* policy, Notify* notify,
                  std::optional<size_t> shared_memory_comms_size = std::nullopt);
-  ~UnotifyMonitor() { Join(); }
+  ~UnotifyMonitor() override {
+    Join();
+    DestroyNetworkProxyServer();
+  }
 
   void Kill() override {
     external_kill_request_flag_.clear(std::memory_order_relaxed);

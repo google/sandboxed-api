@@ -48,7 +48,10 @@ class PtraceMonitor : public MonitorBase {
  public:
   PtraceMonitor(Executor* executor, Policy* policy, Notify* notify,
                 std::optional<size_t> shared_memory_comms_size = std::nullopt);
-  ~PtraceMonitor() { Join(); }
+  ~PtraceMonitor() override {
+    Join();
+    DestroyNetworkProxyServer();
+  }
 
   void Kill() override {
     external_kill_request_flag_.clear(std::memory_order_relaxed);
