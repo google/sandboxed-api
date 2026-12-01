@@ -20,11 +20,13 @@ add_library(sapi::lwbox_sandbox_config ALIAS sapi_lwbox_sandbox_config)
 target_link_libraries(sapi_lwbox_sandbox_config
   PUBLIC
     absl::check
+    absl::core_headers
     absl::flags
+    absl::no_destructor
     absl::status
     absl::statusor
+    absl::synchronization
     absl::time
-    sandbox2::allowlists_seccomp_speculation
     sandbox2::limits
     sandbox2::policy
     sandbox2::policybuilder

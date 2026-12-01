@@ -95,6 +95,28 @@ TEST(SandboxConfigTest, DefaultPolicyBuilderBuildsValidPolicy) {
   EXPECT_THAT(policy, IsOk());
 }
 
+// Number of calls of each of the two hooks that this test registers.
+int policy_hook_calls[2] = {};
+
+[[maybe_unused]] const bool kPolicyHooksRegistered =
+    RegisterPolicyBuilderHook(
+        [](sandbox2::PolicyBuilder*) { ++policy_hook_calls[0]; }) &&
+    RegisterPolicyBuilderHook(
+        [](sandbox2::PolicyBuilder*) { ++policy_hook_calls[1]; });
+
+TEST(SandboxConfigTest, DefaultPolicyBuilderCallsEveryRegisteredHook) {
+  const int calls_before[2] = {policy_hook_calls[0], policy_hook_calls[1]};
+  EXPECT_THAT(DefaultPolicyBuilder().TryBuild(), IsOk());
+  EXPECT_EQ(policy_hook_calls[0], calls_before[0] + 1);
+  EXPECT_EQ(policy_hook_calls[1], calls_before[1] + 1);
+}
+
+TEST(SandboxConfigDeathTest, RegisterPolicyBuilderHookAfterPolicyBuildDies) {
+  EXPECT_THAT(DefaultPolicyBuilder().TryBuild(), IsOk());
+  EXPECT_DEATH(RegisterPolicyBuilderHook([](sandbox2::PolicyBuilder*) {}),
+               "called after DefaultPolicyBuilder");
+}
+
 // Builds the merged sandbox config with the current flags.
 ::sapi::SandboxConfig CreateMergedSandboxConfigForTest() {
   static constexpr ::sapi::EmbedToc kDummyToc = {
@@ -123,7 +145,8 @@ TEST(SandboxConfigTest, CreateMergedSandboxConfigPopulatesExpectedDefaults) {
   EXPECT_EQ(config.sandbox2.limits->rlimit_cpu().rlim_cur, RLIM64_INFINITY);
   EXPECT_EQ(config.sandbox2.limits->rlimit_fsize().rlim_cur, RLIM64_INFINITY);
   EXPECT_EQ(config.sandbox2.limits->rlimit_nofile().rlim_cur, RLIM64_INFINITY);
-  EXPECT_EQ(config.sandbox2.limits->rlimit_core().rlim_cur, RLIM64_INFINITY);
+  EXPECT_EQ(config.sandbox2.limits->rlimit_core().rlim_cur, 0);
+  EXPECT_EQ(config.sandbox2.limits->rlimit_core().rlim_max, 0);
   EXPECT_EQ(config.sandbox2.limits->wall_time_limit(), absl::ZeroDuration());
 }
 

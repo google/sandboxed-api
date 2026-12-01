@@ -21,14 +21,17 @@
 #include <memory>
 #include <optional>
 #include <utility>
+#include <vector>
 
+#include "absl/base/no_destructor.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/flags/flag.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
+#include "absl/synchronization/mutex.h"
 #include "absl/time/time.h"
 #include "sandboxed_api/embed_toc.h"
 #include "sandboxed_api/sandbox.h"
-#include "sandboxed_api/sandbox2/allowlists/seccomp_speculation.h"
 #include "sandboxed_api/sandbox2/limits.h"
 #include "sandboxed_api/sandbox2/policy.h"
 #include "sandboxed_api/sandbox2/policybuilder.h"
@@ -51,11 +54,49 @@ ABSL_FLAG(uint16_t, lwbox_shared_memory_mb, 128,
 
 namespace sapi::lwbox {
 
+namespace {
+
+struct PolicyBuilderHooks {
+  absl::Mutex mu;
+  std::vector<PolicyBuilderHook> hooks ABSL_GUARDED_BY(mu);
+  // Set by the first `DefaultPolicyBuilder()` call. A hook registered later
+  // would not apply, so registration then CHECK-fails.
+  bool policy_built ABSL_GUARDED_BY(mu) = false;
+};
+
+PolicyBuilderHooks& GetPolicyBuilderHooks() {
+  static absl::NoDestructor<PolicyBuilderHooks> hooks;
+  return *hooks;
+}
+
+}  // namespace
+
+bool RegisterPolicyBuilderHook(PolicyBuilderHook hook) {
+  CHECK(hook != nullptr);
+  PolicyBuilderHooks& registry = GetPolicyBuilderHooks();
+  absl::MutexLock lock(registry.mu);
+  CHECK(!registry.policy_built)
+      << "RegisterPolicyBuilderHook() was called after DefaultPolicyBuilder(), "
+         "so the hook would not apply. Register hooks during static "
+         "initialization.";
+  registry.hooks.push_back(hook);
+  return true;
+}
+
 sandbox2::PolicyBuilder DefaultPolicyBuilder() {
   sandbox2::PolicyBuilder builder =
       sapi::Sandbox2Config::DefaultPolicyBuilder();
   builder.AllowMultithreading();
-  builder.Allow(sandbox2::SeccompSpeculation());
+  std::vector<PolicyBuilderHook> hooks;
+  {
+    PolicyBuilderHooks& registry = GetPolicyBuilderHooks();
+    absl::MutexLock lock(registry.mu);
+    registry.policy_built = true;
+    hooks = registry.hooks;
+  }
+  for (PolicyBuilderHook hook : hooks) {
+    hook(&builder);
+  }
   return builder;
 }
 
@@ -89,7 +130,7 @@ sandbox2::PolicyBuilder DefaultPolicyBuilder() {
                             .set_rlimit_cpu(RLIM64_INFINITY)
                             .set_rlimit_fsize(RLIM64_INFINITY)
                             .set_rlimit_nofile(RLIM64_INFINITY)
-                            .set_rlimit_core(RLIM64_INFINITY)
+                            .set_rlimit_core(0)
                             .set_walltime_limit(absl::ZeroDuration()),
           },
   };

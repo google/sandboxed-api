@@ -38,6 +38,26 @@ ABSL_DECLARE_FLAG(uint16_t, lwbox_shared_memory_mb);
 
 namespace sapi::lwbox {
 
+// A function that extends the Sandbox2 policy of the merged sandbox. All LWBox
+// libraries in a binary share this sandbox, so `DefaultPolicyBuilder()` calls
+// the hooks of all of them, in no specific order.
+using PolicyBuilderHook = void (*)(sandbox2::PolicyBuilder* builder);
+
+// Registers `hook` and returns true, so that the result can initialize a
+// global. Call it during static initialization, for example in a
+// SANDBOX_HOST_CODE block of the annotations file. It CHECK-fails after the
+// first `DefaultPolicyBuilder()` call, because the hook would not apply. To
+// make a data file readable in the sandbox:
+//
+//   SANDBOX_HOST_CODE(R"cc(
+//     [[maybe_unused]] const bool kPolicyHookRegistered =
+//         sapi::lwbox::RegisterPolicyBuilderHook(
+//             [](sandbox2::PolicyBuilder* builder) {
+//               builder->AddFileIfExists("/path/to/data.def", /*is_ro=*/true);
+//             });
+//   )cc");
+bool RegisterPolicyBuilderHook(PolicyBuilderHook hook);
+
 // Returns the default PolicyBuilder for lightweight sandboxed libraries.
 sandbox2::PolicyBuilder DefaultPolicyBuilder();
 
