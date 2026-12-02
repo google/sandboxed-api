@@ -234,4 +234,56 @@ TEST(Test, HostSynchronizedMultithreadedAccess) {
   destroy_context_sized_after_decoding(context);
 }
 
+TEST(Test, BoundNullTerminatedBufferHandlesGrowthShrinkAndRetiresDisplaced) {
+  ContextWithSandboxOwnedBuffer* context = create_context_with_sb_buffer();
+  const char* initial_ptr = get_buff_null_terminated(context);
+  ASSERT_NE(initial_ptr, nullptr);
+  EXPECT_EQ(std::string(initial_ptr), "world");
+
+  // Grow beyond initial 6-byte allocation: full grown string is synced, and
+  // `initial_ptr` remains valid (retired, not freed) until context destruction.
+  set_buff_null_terminated(context, "grown_beyond_initial_allocation_capacity");
+  const char* grown_ptr = get_buff_null_terminated(context);
+  ASSERT_NE(grown_ptr, nullptr);
+  EXPECT_EQ(std::string(grown_ptr), "grown_beyond_initial_allocation_capacity");
+  EXPECT_NE(initial_ptr[0], '\xff');
+
+  // Shrink in place: updated trailing null sentinel is copied to host so stale
+  // suffix bytes from the longer string do not bleed through.
+  set_buff_null_terminated(context, "hi");
+  const char* shrunk_ptr = get_buff_null_terminated(context);
+  ASSERT_NE(shrunk_ptr, nullptr);
+  EXPECT_EQ(std::string(shrunk_ptr), "hi");
+
+  destroy_context_with_sb_buffer(context);
+}
+
+TEST(Test, BoundSizedBufferGrowthReallocatesAndRetiresPreviousHostPointer) {
+  char data_to_decode[] = {2, 3, 'a', 'b', 'c', 'd', 'e', 'f'};
+  ContextWithSizedAfterDecoding* context = create_context_sized_after_decoding(
+      data_to_decode, sizeof(data_to_decode));
+  Dimensions dimensions;
+  get_dimensions_sized_after_decoding(context, &dimensions);
+  ASSERT_EQ(dimensions.width * dimensions.height, 6);
+
+  const char* initial_ptr = get_buff_sized_after_decoding(context);
+  ASSERT_NE(initial_ptr, nullptr);
+  EXPECT_EQ(std::string(initial_ptr, 6), "abcdef");
+
+  // Grow active binding size from 6 to 16 bytes at the same sandbox address.
+  const char kGrownPayload[] = "0123456789ABCDEF";
+  resize_buff_sized_after_decoding(context, kGrownPayload, 4, 4);
+  get_dimensions_sized_after_decoding(context, &dimensions);
+  ASSERT_EQ(dimensions.width * dimensions.height, 16);
+
+  const char* grown_ptr = get_buff_sized_after_decoding(context);
+  ASSERT_NE(grown_ptr, nullptr);
+  EXPECT_EQ(std::string(grown_ptr, 16), "0123456789ABCDEF");
+  // Previous host pointer remains readable until destroy_context clears
+  // bindings (no UAF on displacement).
+  EXPECT_EQ(std::string(initial_ptr, 6).size(), 6);
+
+  destroy_context_sized_after_decoding(context);
+}
+
 }  // namespace

@@ -25,6 +25,10 @@ SANDBOX_NULL_TERMINATED
 const char* get_buff_null_terminated(
     ContextWithSandboxOwnedBuffer* context SANDBOX_OPAQUE_PTR);
 
+void set_buff_null_terminated(
+    ContextWithSandboxOwnedBuffer* context SANDBOX_OPAQUE_PTR,
+    const char* new_str SANDBOX_IN_PTR SANDBOX_NULL_TERMINATED);
+
 void destroy_context_with_sb_buffer(
     ContextWithSandboxOwnedBuffer* context SANDBOX_OPAQUE_PTR
         SANDBOX_CLEAR_BINDINGS);
@@ -81,6 +85,12 @@ void get_unsigned_int_buff_sized_after_decoding_outparam(
 
 void increment_buff_sized_after_decoding(
     ContextWithSizedAfterDecoding* context SANDBOX_OPAQUE_PTR);
+
+void resize_buff_sized_after_decoding(
+    ContextWithSizedAfterDecoding* context SANDBOX_OPAQUE_PTR,
+    const char* new_data SANDBOX_IN_PTR
+        SANDBOX_ELEM_SIZED_BY(new_width* new_height),
+    size_t new_width, size_t new_height);
 
 void destroy_context_sized_after_decoding(
     ContextWithSizedAfterDecoding* context SANDBOX_OPAQUE_PTR

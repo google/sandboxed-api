@@ -1531,9 +1531,10 @@ TEST_F(SandboxedLibraryEmitterTest,
   SAPI_ASSERT_OK_AND_ASSIGN(std::string host_src, emitter.EmitHostSrc(options));
   EXPECT_THAT(host_src, HasSubstr("sapi_structs_packets[sapi_i].inner.data"));
   EXPECT_THAT(host_src, HasSubstr("packets[sapi_i].inner.len"));
-  EXPECT_THAT(host_src,
-              HasSubstr("sapi::lwbox::ContextBindingRegistry::Instance()"
-                        "->GetSize(\n              ctx, \"elem_count\")"));
+  EXPECT_THAT(
+      host_src,
+      ContainsRegex(
+          R"(sapi::lwbox::ContextBindingRegistry::Instance\(\)->GetSize\(\s*\*sandbox,\s*ctx,\s*"elem_count"\))"));
 }
 
 TEST_F(SandboxedLibraryEmitterTest,

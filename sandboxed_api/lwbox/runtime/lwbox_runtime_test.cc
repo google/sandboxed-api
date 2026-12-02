@@ -98,8 +98,11 @@ class MockSandbox : public sapi::SandboxBase {
 
   void set_channel(sapi::RPCChannel* channel) { channel_ = channel; }
   absl::Status Init() override { return absl::OkStatus(); }
-  bool is_active() const override { return true; }
-  void Terminate(bool attempt_graceful_exit = true) override {}
+  bool is_active() const override { return active_; }
+  // Like `Sandbox2Backend::Terminate()`, keeps the RPC channel.
+  void Terminate(bool attempt_graceful_exit = true) override {
+    active_ = false;
+  }
   sapi::RPCChannel* rpc_channel() const override { return channel_; }
   absl::Status AwaitExitStatus() override { return absl::OkStatus(); }
   absl::Status SetWallTimeLimit(absl::Duration limit) const override {
@@ -109,6 +112,26 @@ class MockSandbox : public sapi::SandboxBase {
 
  private:
   sapi::RPCChannel* channel_;
+  bool active_ = true;
+};
+
+// Sandbox whose `rpc_channel()` first runs `on_lookup`. The registries must not
+// hold their lock while they call `rpc_channel()`, because the first call on a
+// thread can wait for the sandboxee. So `on_lookup` can use the same registry;
+// it deadlocks if the registry holds its lock.
+class ChannelLookupHookSandbox : public MockSandbox {
+ public:
+  ChannelLookupHookSandbox(sapi::RPCChannel* channel,
+                           absl::AnyInvocable<void() const> on_lookup)
+      : MockSandbox(channel), on_lookup_(std::move(on_lookup)) {}
+
+  sapi::RPCChannel* rpc_channel() const override {
+    on_lookup_();
+    return MockSandbox::rpc_channel();
+  }
+
+ private:
+  absl::AnyInvocable<void() const> on_lookup_;
 };
 
 // =========================================================================
@@ -118,41 +141,42 @@ class MockSandbox : public sapi::SandboxBase {
 TEST(LwboxRuntimeTest, ContextBindingRegistryBasic) {
   auto* reg = ContextBindingRegistry::Instance();
   int dummy_context = 42;
-
-  EXPECT_EQ(reg->BindSize(&dummy_context, "len", 100), std::nullopt);
-  EXPECT_EQ(reg->GetSize(&dummy_context, "len"), 100);
-
-  EXPECT_EQ(reg->BindSize(&dummy_context, "len", 200), 100);
-  EXPECT_EQ(reg->GetSize(&dummy_context, "len"), 200);
-
   MockRPCChannel mock_channel;
   MockSandbox sandbox(&mock_channel);
+
+  EXPECT_EQ(reg->BindSize(sandbox, &dummy_context, "len", 100), std::nullopt);
+  EXPECT_EQ(reg->GetSize(sandbox, &dummy_context, "len"), 100);
+
+  EXPECT_EQ(reg->BindSize(sandbox, &dummy_context, "len", 200), 100);
+  EXPECT_EQ(reg->GetSize(sandbox, &dummy_context, "len"), 200);
+
   reg->ClearBindings(sandbox, &dummy_context);
 
-  EXPECT_EQ(reg->BindSize(&dummy_context, "len", 300), std::nullopt);
-  EXPECT_EQ(reg->GetSize(&dummy_context, "len"), 300);
+  EXPECT_EQ(reg->BindSize(sandbox, &dummy_context, "len", 300), std::nullopt);
+  EXPECT_EQ(reg->GetSize(sandbox, &dummy_context, "len"), 300);
 
   reg->ClearBindings(sandbox, &dummy_context);
+  reg->ForgetSandbox(sandbox);
 }
 
 TEST(LwboxRuntimeTest, ContextBindingRegistryMultiContextIsolation) {
   auto* reg = ContextBindingRegistry::Instance();
   int ctx1 = 1;
   int ctx2 = 2;
-
-  reg->BindSize(&ctx1, "size", 10);
-  reg->BindSize(&ctx2, "size", 20);
-
-  EXPECT_EQ(reg->GetSize(&ctx1, "size"), 10);
-  EXPECT_EQ(reg->GetSize(&ctx2, "size"), 20);
-
   MockRPCChannel mock_channel;
   MockSandbox sandbox(&mock_channel);
+
+  reg->BindSize(sandbox, &ctx1, "size", 10);
+  reg->BindSize(sandbox, &ctx2, "size", 20);
+
+  EXPECT_EQ(reg->GetSize(sandbox, &ctx1, "size"), 10);
+  EXPECT_EQ(reg->GetSize(sandbox, &ctx2, "size"), 20);
+
   void* fake_remote1 = reinterpret_cast<void*>(0x4000);
   void* fake_remote2 = reinterpret_cast<void*>(0x5000);
 
-  reg->RetainPointer(&ctx1, "buf", 0x4000, 10);
-  reg->RetainPointer(&ctx2, "buf", 0x5000, 20);
+  reg->RetainPointer(sandbox, &ctx1, "buf", 0x4000, 10);
+  reg->RetainPointer(sandbox, &ctx2, "buf", 0x5000, 20);
 
   EXPECT_CALL(mock_channel, Free(fake_remote1))
       .WillOnce(Return(absl::OkStatus()));
@@ -162,6 +186,7 @@ TEST(LwboxRuntimeTest, ContextBindingRegistryMultiContextIsolation) {
   EXPECT_CALL(mock_channel, Free(fake_remote2))
       .WillOnce(Return(absl::OkStatus()));
   reg->ClearBindings(sandbox, &ctx2);
+  reg->ForgetSandbox(sandbox);
 }
 
 TEST(LwboxRuntimeTest, ContextBindingRegistryNullHandling) {
@@ -174,8 +199,31 @@ TEST(LwboxRuntimeTest, ContextBindingRegistryNullHandling) {
 
   int ctx = 3;
   // Retaining remote_ptr == 0 safely no-ops
-  reg->RetainPointer(&ctx, "empty", 0, 0);
+  reg->RetainPointer(sandbox, &ctx, "empty", 0, 0);
   reg->ClearBindings(sandbox, &ctx);
+  reg->ForgetSandbox(sandbox);
+}
+
+TEST(LwboxRuntimeTest, ContextBindingRegistryLooksUpSessionOutsideLock) {
+  auto* reg = ContextBindingRegistry::Instance();
+  MockRPCChannel mock_channel;
+  MockSandbox other(&mock_channel);
+  int ctx = 5;
+  ChannelLookupHookSandbox sandbox(
+      &mock_channel, [&] { reg->BindSize(other, &ctx, "len", 1); });
+
+  reg->BindSize(sandbox, &ctx, "len", 2);
+  EXPECT_EQ(reg->GetSize(sandbox, &ctx, "len"), 2);
+  reg->RetainPointer(sandbox, &ctx, "buf", 0x4000, 8);
+  EXPECT_NE(reg->HostBufferFor(sandbox, &ctx, "buf", 0x4000, 8), nullptr);
+  EXPECT_CALL(mock_channel, Free(reinterpret_cast<void*>(0x4000)))
+      .WillOnce(Return(absl::OkStatus()));
+  reg->ClearBindings(sandbox, &ctx);
+  EXPECT_EQ(reg->GetSize(other, &ctx, "len"), 1);
+
+  reg->ClearBindings(other, &ctx);
+  reg->ForgetSandbox(sandbox);
+  reg->ForgetSandbox(other);
 }
 
 TEST(LwboxRuntimeTest, ContextBindingRegistryHostBufferAndSync) {
@@ -185,55 +233,55 @@ TEST(LwboxRuntimeTest, ContextBindingRegistryHostBufferAndSync) {
   MockRPCChannel mock_channel;
   MockSandbox sandbox(&mock_channel);
 
-  EXPECT_EQ(reg->GetBoundHostBuffer(&dummy_context, "buf"), std::nullopt);
-
-  void* host_buf = std::malloc(64);
+  void* host_buf =
+      reg->HostBufferFor(sandbox, &dummy_context, "buf", 0x9000, 64);
   ASSERT_NE(host_buf, nullptr);
-  std::memset(host_buf, 0xAA, 64);
-
-  reg->BindHostBuffer(&dummy_context, "buf", 0x9000, host_buf, 64);
-
-  auto bound = reg->GetBoundHostBuffer(&dummy_context, "buf");
-  ASSERT_TRUE(bound.has_value());
-  EXPECT_EQ(bound->remote_ptr, 0x9000);
-  EXPECT_EQ(bound->host_ptr, host_buf);
-  EXPECT_EQ(bound->bytes, 64);
+  // A size that fits returns the same buffer.
+  EXPECT_EQ(reg->HostBufferFor(sandbox, &dummy_context, "buf", 0x9000, 32),
+            host_buf);
 
   // SyncFromSandboxToHost copy
   EXPECT_CALL(mock_channel, CopyFromSandbox(0x9000, _)).WillOnce(Return(64));
-  SyncFromSandboxToHost(sandbox, bound->remote_ptr, bound->host_ptr,
-                        bound->bytes);
+  SyncFromSandboxToHost(sandbox, 0x9000, host_buf, 64);
 
   // ClearBindings must free the host buffer via std::free
   reg->ClearBindings(sandbox, &dummy_context);
-  EXPECT_EQ(reg->GetBoundHostBuffer(&dummy_context, "buf"), std::nullopt);
+  reg->ForgetSandbox(sandbox);
 }
 
 TEST(LwboxRuntimeTest,
-     ContextBindingRegistryHostBufferReplacementFreesPrevious) {
+     ContextBindingRegistryHostBufferTracksDistinctRemotesAndRetiresGrowth) {
   auto* reg = ContextBindingRegistry::Instance();
   int dummy_context = 101;
 
   MockRPCChannel mock_channel;
   MockSandbox sandbox(&mock_channel);
 
-  void* host_buf1 = std::malloc(32);
-  ASSERT_NE(host_buf1, nullptr);
-  reg->BindHostBuffer(&dummy_context, "buf", 0x9100, host_buf1, 32);
+  // Distinct remote pointers under the same (context, name) get distinct
+  // buffers that do not displace each other.
+  char* row0 = static_cast<char*>(
+      reg->HostBufferFor(sandbox, &dummy_context, "buf", 0x9100, 32));
+  std::memcpy(row0, "row-zero-still-live", 20);
+  char* row1 = static_cast<char*>(
+      reg->HostBufferFor(sandbox, &dummy_context, "buf", 0x9200, 64));
+  std::memcpy(row1, "row-one-live", 13);
+  EXPECT_NE(row0, row1);
+  EXPECT_EQ(reg->HostBufferFor(sandbox, &dummy_context, "buf", 0x9100, 32),
+            row0);
+  EXPECT_STREQ(row0, "row-zero-still-live");
 
-  void* host_buf2 = std::malloc(64);
-  ASSERT_NE(host_buf2, nullptr);
-  // Replacing binding frees host_buf1 and registers host_buf2
-  reg->BindHostBuffer(&dummy_context, "buf", 0x9200, host_buf2, 64);
-
-  auto bound = reg->GetBoundHostBuffer(&dummy_context, "buf");
-  ASSERT_TRUE(bound.has_value());
-  EXPECT_EQ(bound->remote_ptr, 0x9200);
-  EXPECT_EQ(bound->host_ptr, host_buf2);
-  EXPECT_EQ(bound->bytes, 64);
+  // Growing the buffer of one remote pointer returns a new buffer of twice the
+  // size, and keeps the old buffer alive until ClearBindings.
+  char* row1_grown = static_cast<char*>(
+      reg->HostBufferFor(sandbox, &dummy_context, "buf", 0x9200, 65));
+  EXPECT_NE(row1_grown, row1);
+  std::memset(row1_grown, 'x', 128);
+  EXPECT_STREQ(row1, "row-one-live");
+  EXPECT_EQ(reg->HostBufferFor(sandbox, &dummy_context, "buf", 0x9200, 128),
+            row1_grown);
 
   reg->ClearBindings(sandbox, &dummy_context);
-  EXPECT_EQ(reg->GetBoundHostBuffer(&dummy_context, "buf"), std::nullopt);
+  reg->ForgetSandbox(sandbox);
 }
 
 TEST(LwboxRuntimeTest, ContextBindingRegistryCheckFailures)
@@ -244,7 +292,7 @@ NO_SANITIZE_NULLABILITY_ATTR {
   MockSandbox sandbox(&mock_channel);
 
   // GetSize for missing label must CHECK-fail
-  EXPECT_DEATH(reg->GetSize(&dummy_context, "missing_label"),
+  EXPECT_DEATH(reg->GetSize(sandbox, &dummy_context, "missing_label"),
                "Missing context size binding for label: missing_label");
 
 #if defined(__clang__)
@@ -252,102 +300,88 @@ NO_SANITIZE_NULLABILITY_ATTR {
 #pragma clang diagnostic ignored "-Wnonnull"
 #endif
   // BindSize with null context must CHECK-fail
-  EXPECT_DEATH(reg->BindSize(nullptr, "len", 10),
+  EXPECT_DEATH(reg->BindSize(sandbox, nullptr, "len", 10),
                "BindSize called with null context");
 
   // GetSize with null context must CHECK-fail
-  EXPECT_DEATH(reg->GetSize(nullptr, "len"),
+  EXPECT_DEATH(reg->GetSize(sandbox, nullptr, "len"),
                "GetSize called with null context");
 
   // RetainPointer with null context must CHECK-fail
-  EXPECT_DEATH(reg->RetainPointer(nullptr, "buf", 0x1000, 10),
+  EXPECT_DEATH(reg->RetainPointer(sandbox, nullptr, "buf", 0x1000, 10),
                "RetainPointer called with null context");
 
-  // GetBoundHostBuffer with null context must CHECK-fail
-  EXPECT_DEATH(reg->GetBoundHostBuffer(nullptr, "buf"),
-               "GetBoundHostBuffer called with null context");
-
-  // BindHostBuffer with null context must CHECK-fail
-  void* host_buf = std::malloc(16);
-  EXPECT_DEATH(reg->BindHostBuffer(nullptr, "buf", 0x1000, host_buf, 16),
-               "BindHostBuffer called with null context");
-
-  // BindHostBuffer with null host_ptr must CHECK-fail
-  EXPECT_DEATH(reg->BindHostBuffer(&dummy_context, "buf", 0x1000, nullptr, 16),
-               "BindHostBuffer called with null host_ptr");
+  // HostBufferFor with null context must CHECK-fail
+  EXPECT_DEATH(reg->HostBufferFor(sandbox, nullptr, "buf", 0x1000, 16),
+               "HostBufferFor called with null context");
 #if defined(__clang__)
 #pragma clang diagnostic pop
 #endif
 
   // Conflicting RetainPointer without prior ClearBindings must CHECK-fail
-  reg->RetainPointer(&dummy_context, "conflict_buf", 0x2000, 20);
+  reg->RetainPointer(sandbox, &dummy_context, "conflict_buf", 0x2000, 20);
   EXPECT_CALL(mock_channel, Free(reinterpret_cast<void*>(0x2000)))
       .WillOnce(Return(absl::OkStatus()));
 
-  EXPECT_DEATH(reg->RetainPointer(&dummy_context, "conflict_buf", 0x3000, 30),
-               "RetainPointer overwriting previously retained pointer");
+  EXPECT_DEATH(
+      reg->RetainPointer(sandbox, &dummy_context, "conflict_buf", 0x3000, 30),
+      "RetainPointer overwriting previously retained pointer");
 
   reg->ClearBindings(sandbox, &dummy_context);
-  std::free(host_buf);
+  reg->ForgetSandbox(sandbox);
 }
 
 TEST(LwboxRuntimeTest, ClearBindingsFailsWhenRpcChannelIsNullWithRetained) {
   auto* reg = ContextBindingRegistry::Instance();
   int dummy_context = 43;
 
-  reg->RetainPointer(&dummy_context, "buf", 0x4000, 10);
-
   MockSandbox sandbox_no_channel(nullptr);
+  reg->RetainPointer(sandbox_no_channel, &dummy_context, "buf", 0x4000, 10);
   EXPECT_DEATH(reg->ClearBindings(sandbox_no_channel, &dummy_context),
                "Sandbox RPCChannel is null while clearing remote bindings");
-
-  MockRPCChannel mock_channel;
-  MockSandbox sandbox(&mock_channel);
-  EXPECT_CALL(mock_channel, Free(reinterpret_cast<void*>(0x4000)))
-      .WillOnce(Return(absl::OkStatus()));
-  reg->ClearBindings(sandbox, &dummy_context);
+  reg->ForgetSandbox(sandbox_no_channel);
 }
 
 TEST(LwboxRuntimeTest, ClearBindingsPropagatesFreeError) {
   auto* reg = ContextBindingRegistry::Instance();
   int dummy_context = 44;
   void* fake_remote = reinterpret_cast<void*>(0x8100);
+  MockRPCChannel mock_channel;
+  MockSandbox sandbox(&mock_channel);
 
-  reg->RetainPointer(&dummy_context, "buf",
+  reg->RetainPointer(sandbox, &dummy_context, "buf",
                      reinterpret_cast<uintptr_t>(fake_remote), 1024);
 
   EXPECT_DEATH(
       {
-        MockRPCChannel mock_channel;
-        MockSandbox sandbox(&mock_channel);
         EXPECT_CALL(mock_channel, Free(fake_remote))
             .WillOnce(Return(absl::InternalError("Free error")));
         reg->ClearBindings(sandbox, &dummy_context);
       },
       "Failed to free retained remote pointer");
 
-  MockRPCChannel mock_channel;
-  MockSandbox sandbox(&mock_channel);
   EXPECT_CALL(mock_channel, Free(fake_remote))
       .WillOnce(Return(absl::OkStatus()));
   reg->ClearBindings(sandbox, &dummy_context);
+  reg->ForgetSandbox(sandbox);
 }
 
 TEST(LwboxRuntimeTest, ClearBindingsDeduplicatesPointers) {
   auto* reg = ContextBindingRegistry::Instance();
   int dummy_context = 45;
-
-  reg->RetainPointer(&dummy_context, "buf1", 0x4000, 10);
-  // Re-retaining same pointer under different label should not double-free
-  reg->RetainPointer(&dummy_context, "buf2", 0x4000, 10);
-
   MockRPCChannel mock_channel;
   MockSandbox sandbox(&mock_channel);
+
+  reg->RetainPointer(sandbox, &dummy_context, "buf1", 0x4000, 10);
+  // Re-retaining same pointer under different label should not double-free
+  reg->RetainPointer(sandbox, &dummy_context, "buf2", 0x4000, 10);
+
   EXPECT_CALL(mock_channel, Free(reinterpret_cast<void*>(0x4000)))
       .Times(1)
       .WillOnce(Return(absl::OkStatus()));
 
   reg->ClearBindings(sandbox, &dummy_context);
+  reg->ForgetSandbox(sandbox);
 }
 
 TEST(LwboxRuntimeTest, SyncFromSandboxToHostCheckFailures) {
@@ -1785,6 +1819,103 @@ TEST(LwboxRuntimeTest,
   EXPECT_THAT(scoped.sandbox().Allocate(&reusable_cb, /*automatic_free=*/false),
               StatusIs(absl::StatusCode::kFailedPrecondition,
                        HasSubstr("Callback functor is empty")));
+}
+
+TEST(LwboxRuntimeTest, RetainPointerSameRemoteUpdatesSize) {
+  auto* reg = ContextBindingRegistry::Instance();
+  MockRPCChannel ch;
+  MockSandbox sb(&ch);
+  int dummy_ctx = 0;
+
+  reg->RetainPointer(sb, &dummy_ctx, "buf", 0x5000, 16);
+  // Re-retaining the exact same `remote_ptr` updates the byte count cleanly.
+  reg->RetainPointer(sb, &dummy_ctx, "buf", 0x5000, 32);
+
+  EXPECT_CALL(ch, Free(reinterpret_cast<void*>(0x5000)))
+      .WillOnce(Return(absl::OkStatus()));
+  reg->ClearBindings(sb, &dummy_ctx);
+  reg->ForgetSandbox(sb);
+}
+
+TEST(LwboxRuntimeTest,
+     ContextBindingRegistryIsolatesSandboxesAndRestartedSessions) {
+  auto* reg = ContextBindingRegistry::Instance();
+  MockRPCChannel ch_a1;
+  MockRPCChannel ch_a2;
+  MockRPCChannel ch_b;
+  MockSandbox sb_a(&ch_a1);
+  MockSandbox sb_b(&ch_b);
+  const void* kSameRemoteCtx = reinterpret_cast<const void*>(0x7000);
+
+  reg->BindSize(sb_a, kSameRemoteCtx, "len", 64);
+  reg->BindSize(sb_b, kSameRemoteCtx, "len", 256);
+  reg->RetainPointer(sb_a, kSameRemoteCtx, "buf", 0x9000, 64);
+  reg->RetainPointer(sb_b, kSameRemoteCtx, "buf", 0x9000, 256);
+  void* host_a = reg->HostBufferFor(sb_a, kSameRemoteCtx, "out", 0x9100, 64);
+
+  EXPECT_EQ(reg->GetSize(sb_a, kSameRemoteCtx, "len"), 64u);
+  EXPECT_EQ(reg->GetSize(sb_b, kSameRemoteCtx, "len"), 256u);
+
+  // Clearing `sb_b` must not disturb `sb_a` even when `kSameRemoteCtx` matches.
+  EXPECT_CALL(ch_b, Free(reinterpret_cast<void*>(0x9000)))
+      .WillOnce(Return(absl::OkStatus()));
+  reg->ClearBindings(sb_b, kSameRemoteCtx);
+  EXPECT_EQ(reg->GetSize(sb_a, kSameRemoteCtx, "len"), 64u);
+
+  // Restarting `sb_a` in place (switching to `ch_a2`) must invalidate old
+  // session bindings, free old session host buffers on next mutation, and never
+  // call `Free` on `ch_a2` for old-session `retained_` addresses. The old
+  // host buffer is freed only after the new one is allocated, so the two
+  // addresses differ.
+  sb_a.set_channel(&ch_a2);
+  EXPECT_NE(reg->HostBufferFor(sb_a, kSameRemoteCtx, "out", 0x9100, 64),
+            host_a);
+  EXPECT_DEATH(reg->GetSize(sb_a, kSameRemoteCtx, "len"),
+               "Missing context size binding");
+  EXPECT_EQ(reg->BindSize(sb_a, kSameRemoteCtx, "len", 128), std::nullopt);
+  EXPECT_CALL(ch_a2, Free(_)).Times(0);
+  reg->ClearBindings(sb_a, kSameRemoteCtx);
+  reg->ForgetSandbox(sb_a);
+  reg->ForgetSandbox(sb_b);
+}
+
+TEST(LwboxRuntimeTest, ContextBindingRegistryEnforcesMonotonicSession) {
+  auto* reg = ContextBindingRegistry::Instance();
+  MockRPCChannel ch_older;
+  MockRPCChannel ch_newer;
+  MockSandbox sb(&ch_newer);
+  int ctx = 77;
+
+  reg->BindSize(sb, &ctx, "len", 64);
+
+  // Regressing to an older session_id or a null channel (session_id == 0) must
+  // fail closed rather than wiping live bindings for `ch_newer`.
+  EXPECT_DEATH(
+      {
+        sb.set_channel(&ch_older);
+        reg->BindSize(sb, &ctx, "len", 8);
+      },
+      "stale or terminated sandbox session");
+  EXPECT_DEATH(
+      {
+        sb.set_channel(nullptr);
+        reg->GetSize(sb, &ctx, "len");
+      },
+      "stale or terminated sandbox session");
+  // A terminated sandbox keeps its channel and session ID.
+  EXPECT_DEATH(
+      {
+        sb.Terminate();
+        reg->GetSize(sb, &ctx, "len");
+      },
+      "stale or terminated sandbox session");
+
+  // `ForgetSandbox` resets `active_session_` cleanly.
+  reg->ForgetSandbox(sb);
+  sb.set_channel(&ch_older);
+  reg->BindSize(sb, &ctx, "len", 16);
+  EXPECT_EQ(reg->GetSize(sb, &ctx, "len"), 16u);
+  reg->ForgetSandbox(sb);
 }
 
 TEST(LwboxRuntimeTest, RemoteAddressWrapAroundCheckFails) {

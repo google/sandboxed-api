@@ -190,8 +190,8 @@ std::string CompileBindingExpr(absl::string_view context_var,
     absl::string_view rest = expr;
     if (ConsumeIdentifier(rest) && rest.empty()) {
       return absl::Substitute(
-          "sapi::lwbox::ContextBindingRegistry::Instance()->GetSize($0, "
-          "\"$1\")",
+          "sapi::lwbox::ContextBindingRegistry::Instance()->GetSize(*sandbox, "
+          "$0, \"$1\")",
           context_var, expr);
     }
     return std::string(expr);
@@ -217,7 +217,8 @@ std::string CompileBindingExpr(absl::string_view context_var,
     size_t id_end = expr.size() - rest.size();
     absl::SubstituteAndAppend(
         &result,
-        "sapi::lwbox::ContextBindingRegistry::Instance()->GetSize($0, \"$1\")",
+        "sapi::lwbox::ContextBindingRegistry::Instance()->GetSize(*sandbox, "
+        "$0, \"$1\")",
         context_var, expr.substr(id_begin, id_end - id_begin));
     pos = id_end;
   }
@@ -1656,7 +1657,7 @@ $1  }
           &out,
           R"(  if (sapi_sb_copy_$0 != nullptr && $1 != nullptr) {
     sapi::lwbox::ContextBindingRegistry::Instance()->RetainPointer(
-        $1, "$2", reinterpret_cast<uintptr_t>(sapi_sb_copy_$0),
+        *sandbox, $1, "$2", reinterpret_cast<uintptr_t>(sapi_sb_copy_$0),
         sapi_member_size_$0);
   }
 )",
@@ -1673,96 +1674,91 @@ $1  }
   return out;
 }
 
-// Emits code to synchronize a returned or out-parameter pointer from the
-// sandboxee, allocating a host buffer and caching/binding it in the
-// ContextBindingRegistry. If already bound, synchronizes the existing host copy
-// or re-binds if the remote sandbox pointer changed.
+// Emits code to copy a returned or out-parameter buffer from the sandboxee into
+// the host buffer that the ContextBindingRegistry binds to
+// `(context, name, remote_ptr)`. Computes the size on every call.
 std::string EmitCopyFromAndBindOutPtrCode(
     const CopyFromAndBindOutPtr& cb, absl::string_view out_ptr_name,
     absl::string_view out_ptr_type, const ir::BufferBounds& buffer_bounds) {
   std::string ctx_name = ResolveContextName(cb.context);
-  std::string size_calc;
-  std::string alloc_and_copy_code;
-
-  if (const auto* byte = std::get_if<ir::bounds::ByteCount>(&buffer_bounds)) {
-    size_calc = absl::Substitute("size_t sapi_binding_size = $0;\n",
-                                 CompileDerefOrRawSizeExpr(byte->size_expr));
-    alloc_and_copy_code = R"(
-        sapi_host_copy = calloc(sapi_binding_size, sizeof(char));
-        sapi::lwbox::SyncFromSandboxToHost(
-            *sandbox, sapi_sb_ptr, sapi_host_copy, sapi_binding_size);
-)";
-  } else if (const auto* elem =
-                 std::get_if<ir::bounds::ElemCount>(&buffer_bounds)) {
-    size_calc = absl::Substitute(
-        "size_t sapi_binding_size = "
-        "sandbox->CheckedMultiply(sizeof(*sapi_returned_sb_ptr), ($0));\n",
-        CompileDerefOrRawSizeExpr(elem->size_expr));
-    alloc_and_copy_code = R"(
-        sapi_host_copy = calloc(sapi_binding_size, sizeof(char));
-        sapi::lwbox::SyncFromSandboxToHost(
-            *sandbox, sapi_sb_ptr, sapi_host_copy, sapi_binding_size);
-)";
-  } else if (std::holds_alternative<ir::bounds::NullTerminated>(
-                 buffer_bounds)) {
-    alloc_and_copy_code = R"(
-        std::vector<char> sapi_remote_arr =
-            sapi::lwbox::ReadNullTerminatedArray(
-                *sandbox, sapi_sb_ptr, sizeof(*sapi_returned_sb_ptr));
-        size_t sapi_binding_size =
-            sapi_remote_arr.size() - sizeof(*sapi_returned_sb_ptr);
-        sapi_host_copy = calloc(sapi_remote_arr.size(), sizeof(char));
-        memcpy(sapi_host_copy, sapi_remote_arr.data(), sapi_binding_size);
-)";
-  } else if (const auto* binding =
-                 std::get_if<ir::bounds::SizedByBinding>(&buffer_bounds)) {
-    std::string context_var = ResolveContextName(binding->context_expr);
-    std::string size_expr =
-        CompileSizedByBindingExpr(context_var, binding->binding_name);
-    if (binding->is_elem_sized) {
-      size_expr = absl::Substitute(
-          "sandbox->CheckedMultiply(sizeof(*sapi_returned_sb_ptr), ($0))",
-          size_expr);
+  if (std::holds_alternative<ir::bounds::NullTerminated>(buffer_bounds)) {
+    return absl::Substitute(
+        R"(  {  // Get or create context binding.
+    auto* sapi_returned_sb_ptr = $2.GetValue();
+    if (sapi_returned_sb_ptr != nullptr && $0 != nullptr) {
+      uintptr_t sapi_sb_ptr = reinterpret_cast<uintptr_t>(sapi_returned_sb_ptr);
+      std::vector<char> sapi_remote_arr = sapi::lwbox::ReadNullTerminatedArray(
+          *sandbox, sapi_sb_ptr, sizeof(*sapi_returned_sb_ptr));
+      void* sapi_host_copy =
+          sapi::lwbox::ContextBindingRegistry::Instance()->HostBufferFor(
+              *sandbox, $0, "$1", sapi_sb_ptr, sapi_remote_arr.size());
+      memcpy(sapi_host_copy, sapi_remote_arr.data(), sapi_remote_arr.size());
+      $2.SetValue(reinterpret_cast<$3>(sapi_host_copy));
     }
-    size_calc = absl::Substitute("size_t sapi_binding_size = $0;\n", size_expr);
-    alloc_and_copy_code = R"(
-        sapi_host_copy = calloc(sapi_binding_size, sizeof(char));
-        sapi::lwbox::SyncFromSandboxToHost(
-            *sandbox, sapi_sb_ptr, sapi_host_copy, sapi_binding_size);
-)";
+  }
+)",
+        ctx_name, cb.binding_name, out_ptr_name, out_ptr_type);
   }
 
-  // The `else` branch below reuses the host buffer recorded when the binding
-  // was first created, and syncs it using `sapi_bound_buf->bytes`, the size
-  // captured at bind time. If the sandboxee has since grown the buffer, only
-  // the original number of bytes is copied back and the host copy is stale.
-  // TODO(b/491828958): Re-read the current size instead of reusing the size
-  // captured at bind time.
+  std::string size_expr = std::visit(
+      absl::Overload{
+          [](const ir::bounds::Singleton&) -> std::string {
+            return "sizeof(*sapi_returned_sb_ptr)";
+          },
+          [](const ir::bounds::ByteCount& byte) -> std::string {
+            return CompileDerefOrRawSizeExpr(byte.size_expr);
+          },
+          [](const ir::bounds::ElemCount& elem) -> std::string {
+            return absl::Substitute(
+                "sandbox->CheckedMultiply(sizeof(*sapi_returned_sb_ptr), ($0))",
+                CompileDerefOrRawSizeExpr(elem.size_expr));
+          },
+          [](const ir::bounds::SizedByBinding& binding) -> std::string {
+            std::string context_var = ResolveContextName(binding.context_expr);
+            std::string expr =
+                CompileSizedByBindingExpr(context_var, binding.binding_name);
+            if (binding.is_elem_sized) {
+              return absl::Substitute(
+                  "sandbox->CheckedMultiply(sizeof(*sapi_returned_sb_ptr), "
+                  "($0))",
+                  expr);
+            }
+            return expr;
+          },
+          [](const ir::bounds::ByteSizedByOutparam& byte_out) -> std::string {
+            return absl::Substitute(
+                "($0 == nullptr ? 0 : sapi::lwbox::CheckedToSizeT(*$0))",
+                byte_out.outparam_name);
+          },
+          [](const ir::bounds::ElemSizedByOutparam& elem_out) -> std::string {
+            return absl::Substitute(
+                "($0 == nullptr ? 0 : "
+                "sandbox->CheckedMultiply(sizeof(*sapi_returned_sb_ptr), "
+                "sapi::lwbox::CheckedToSizeT(*$0)))",
+                elem_out.outparam_name);
+          },
+          [](const ir::bounds::NullTerminated&) -> std::string {
+            return "sizeof(*sapi_returned_sb_ptr)";
+          },
+      },
+      buffer_bounds);
+
   return absl::Substitute(
       R"(  {  // Get or create context binding.
     auto* sapi_returned_sb_ptr = $2.GetValue();
     if (sapi_returned_sb_ptr != nullptr && $0 != nullptr) {
       uintptr_t sapi_sb_ptr = reinterpret_cast<uintptr_t>(sapi_returned_sb_ptr);
-      void* sapi_host_copy = nullptr;
-      auto sapi_bound_buf =
-          sapi::lwbox::ContextBindingRegistry::Instance()
-              ->GetBoundHostBuffer($0, "$1");
-      if (!sapi_bound_buf.has_value() ||
-          sapi_bound_buf->remote_ptr != sapi_sb_ptr) {
-        $3$4        sapi::lwbox::ContextBindingRegistry::Instance()
-            ->BindHostBuffer($0, "$1", sapi_sb_ptr, sapi_host_copy,
-                             sapi_binding_size);
-      } else {
-        sapi_host_copy = sapi_bound_buf->host_ptr;
-        sapi::lwbox::SyncFromSandboxToHost(
-            *sandbox, sapi_sb_ptr, sapi_host_copy, sapi_bound_buf->bytes);
-      }
-      $2.SetValue(reinterpret_cast<$5>(sapi_host_copy));
+      size_t sapi_binding_size = $3;
+      void* sapi_host_copy =
+          sapi::lwbox::ContextBindingRegistry::Instance()->HostBufferFor(
+              *sandbox, $0, "$1", sapi_sb_ptr, sapi_binding_size);
+      sapi::lwbox::SyncFromSandboxToHost(*sandbox, sapi_sb_ptr, sapi_host_copy,
+                                         sapi_binding_size);
+      $2.SetValue(reinterpret_cast<$4>(sapi_host_copy));
     }
   }
 )",
-      ctx_name, cb.binding_name, out_ptr_name, size_calc, alloc_and_copy_code,
-      out_ptr_type);
+      ctx_name, cb.binding_name, out_ptr_name, size_expr, out_ptr_type);
 }
 
 // -----------------------------------------------------------------------------
@@ -3639,7 +3635,7 @@ void AppendSizedStructMemberRetain(std::string& out,
       "      if ($2 != nullptr) {\n"
       "        sapi::lwbox::ContextBindingRegistry::Instance()"
       "->RetainPointer(\n"
-      "            $2, absl::StrCat(\"$3_\", sapi_i), $0, $1);\n"
+      "            *sandbox, $2, absl::StrCat(\"$3_\", sapi_i), $0, $1);\n"
       "      } else {\n"
       "        sandbox->Check(sandbox->rpc_channel()->Free(\n"
       "            reinterpret_cast<void*>($0)));\n"
@@ -4766,8 +4762,8 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
                       "nullptr) {\n"
                       "    sapi::lwbox::ContextBindingRegistry::Instance()->"
                       "RetainPointer(\n"
-                      "        $1, \"$2\", sapi_tmp_$0.GetRemoteValue(), "
-                      "sapi_cap_$0);\n"
+                      "        *sandbox, $1, \"$2\", "
+                      "sapi_tmp_$0.GetRemoteValue(), sapi_cap_$0);\n"
                       "  }\n",
                       param.name, ctx_name,
                       buf.context_bound.retain_and_bind->binding_name);
@@ -5485,7 +5481,7 @@ absl::StatusOr<std::string> EmitHostSrc(
           absl::Substitute(
               "  if ($0 != nullptr) {\n"
               "    sapi::lwbox::ContextBindingRegistry::Instance()->BindSize(\n"
-              "        $0, \"$2\", $1);\n"
+              "        *sandbox, $0, \"$2\", $1);\n"
               "  }\n",
               ctx_name, CompileCheckedSizeExpr(bind.host_computable_expr),
               bind.binding_name));

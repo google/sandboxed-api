@@ -25,6 +25,10 @@ const char* get_buff_inline(ContextWithSandboxOwnedBuffer* context);
 // The returned pointer is valid until `destroy_context_with_sb_buffer.
 const char* get_buff_null_terminated(ContextWithSandboxOwnedBuffer* context);
 
+// Updates the null-terminated buffer in place (up to 63 chars).
+void set_buff_null_terminated(ContextWithSandboxOwnedBuffer* context,
+                              const char* new_str);
+
 // Destroys the context and frees the sandbox owned buffers.
 void destroy_context_with_sb_buffer(ContextWithSandboxOwnedBuffer* context);
 
@@ -53,6 +57,10 @@ void get_dimensions_sized_after_decoding(ContextWithSizedAfterDecoding* context,
 
 void increment_buff_sized_after_decoding(
     ContextWithSizedAfterDecoding* context);
+
+void resize_buff_sized_after_decoding(ContextWithSizedAfterDecoding* context,
+                                      const char* new_data, size_t new_width,
+                                      size_t new_height);
 
 const char* get_buff_sized_after_decoding(
     ContextWithSizedAfterDecoding* context);

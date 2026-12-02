@@ -45,38 +45,112 @@
 namespace sapi {
 namespace lwbox {
 
+namespace {
+
+// Returns the session ID of `sandbox`, or 0 if the sandbox is not running.
+// `Sandbox2Backend::Terminate()` keeps the RPC channel and its session ID, so
+// also check `is_active()`. Otherwise the registries do not see a terminated
+// sandbox and keep its entries.
+//
+// Do not call it while holding a registry lock. In a multithreaded sandbox,
+// the first `rpc_channel()` call on a thread spawns a thread channel and waits
+// for the sandboxee. A hung sandboxee would then block all registry users.
+uint64_t SandboxSessionId(const sapi::SandboxBase& sandbox) {
+  const sapi::RPCChannel* channel = sandbox.rpc_channel();
+  return channel != nullptr && sandbox.is_active() ? channel->session_id() : 0;
+}
+
+}  // namespace
+
 ContextBindingRegistry* ContextBindingRegistry::Instance() {
-  static ContextBindingRegistry* instance = new ContextBindingRegistry();
-  return instance;
+  static absl::NoDestructor<ContextBindingRegistry> instance;
+  return instance.get();
+}
+
+void ContextBindingRegistry::EnsureActiveSessionLocked(
+    const sapi::SandboxBase& sandbox, uint64_t session_id,
+    std::vector<void*>* stale_ptrs_to_free) {
+  auto [it, inserted] = active_session_.try_emplace(&sandbox, session_id);
+  if (inserted || it->second == session_id) {
+    return;
+  }
+  CHECK(it->second == 0 || (session_id != 0 && session_id >= it->second))
+      << "ContextBindingRegistry accessed with stale or terminated sandbox "
+         "session "
+      << session_id << " while active session is " << it->second;
+  it->second = session_id;
+  // All entries of `sandbox` belong to the earlier session.
+  EraseSandboxEntriesLocked(sandbox, stale_ptrs_to_free);
+}
+
+void ContextBindingRegistry::EraseSandboxEntriesLocked(
+    const sapi::SandboxBase& sandbox, std::vector<void*>* host_ptrs_to_free) {
+  auto of_sandbox = [&sandbox](const auto& entry) {
+    return entry.first.sandbox == &sandbox;
+  };
+  absl::erase_if(sizes_, of_sandbox);
+  absl::erase_if(retained_, of_sandbox);
+  absl::erase_if(bound_host_buffers_, [&](const auto& entry) {
+    if (!of_sandbox(entry)) {
+      return false;
+    }
+    host_ptrs_to_free->push_back(entry.second.host_ptr);
+    host_ptrs_to_free->insert(host_ptrs_to_free->end(),
+                              entry.second.retired.begin(),
+                              entry.second.retired.end());
+    return true;
+  });
 }
 
 std::optional<size_t> ContextBindingRegistry::BindSize(
-    const void* absl_nonnull context, absl::string_view name, size_t size) {
+    const sapi::SandboxBase& sandbox, const void* absl_nonnull context,
+    absl::string_view name, size_t size) {
   CHECK_NE(context, nullptr)
       << "BindSize called with null context for '" << name << "'";
-  absl::MutexLock lock(mutex_);
-  auto [it, inserted] =
-      sizes_.try_emplace(std::make_pair(context, std::string(name)), size);
-  if (!inserted) {
-    size_t old_size = it->second;
-    it->second = size;
-    return old_size;
+  std::vector<void*> stale_host_ptrs;
+  std::optional<size_t> prev;
+  const uint64_t session_id = SandboxSessionId(sandbox);
+  {
+    absl::MutexLock lock(mutex_);
+    EnsureActiveSessionLocked(sandbox, session_id, &stale_host_ptrs);
+    auto [it, inserted] = sizes_.try_emplace(
+        BindingKey{&sandbox, session_id, context, std::string(name)}, size);
+    if (!inserted) {
+      prev = it->second;
+      it->second = size;
+    }
   }
-  return std::nullopt;
+  for (void* ptr : stale_host_ptrs) {
+    std::free(ptr);
+  }
+  return prev;
 }
 
-size_t ContextBindingRegistry::GetSize(const void* absl_nonnull context,
+size_t ContextBindingRegistry::GetSize(const sapi::SandboxBase& sandbox,
+                                       const void* absl_nonnull context,
                                        absl::string_view name) {
   CHECK_NE(context, nullptr)
       << "GetSize called with null context for '" << name << "'";
-  absl::MutexLock lock(mutex_);
-  auto it = sizes_.find({context, std::string(name)});
-  CHECK(it != sizes_.end())
-      << "Missing context size binding for label: " << name;
-  return it->second;
+  std::vector<void*> stale_host_ptrs;
+  size_t result = 0;
+  const uint64_t session_id = SandboxSessionId(sandbox);
+  {
+    absl::MutexLock lock(mutex_);
+    EnsureActiveSessionLocked(sandbox, session_id, &stale_host_ptrs);
+    auto it = sizes_.find(
+        BindingKey{&sandbox, session_id, context, std::string(name)});
+    CHECK(it != sizes_.end())
+        << "Missing context size binding for label: " << name;
+    result = it->second;
+  }
+  for (void* ptr : stale_host_ptrs) {
+    std::free(ptr);
+  }
+  return result;
 }
 
-void ContextBindingRegistry::RetainPointer(const void* absl_nonnull context,
+void ContextBindingRegistry::RetainPointer(const sapi::SandboxBase& sandbox,
+                                           const void* absl_nonnull context,
                                            absl::string_view name,
                                            uintptr_t remote_ptr, size_t bytes) {
   CHECK_NE(context, nullptr)
@@ -84,65 +158,67 @@ void ContextBindingRegistry::RetainPointer(const void* absl_nonnull context,
       << "', leaking remote_ptr: 0x" << absl::Hex(remote_ptr);
   if (remote_ptr == 0) return;
 
-  absl::MutexLock lock(mutex_);
-  auto [it, inserted] =
-      retained_.try_emplace(std::make_pair(context, std::string(name)),
-                            RetainedBuffer{remote_ptr, bytes});
-  if (!inserted) {
-    CHECK_EQ(it->second.remote_ptr, remote_ptr)
-        << "RetainPointer overwriting previously retained pointer for '" << name
-        << "' without prior ClearBindings (old: 0x"
-        << absl::Hex(it->second.remote_ptr) << ", new: 0x"
-        << absl::Hex(remote_ptr) << ")";
-    it->second.bytes = bytes;
+  std::vector<void*> stale_host_ptrs;
+  const uint64_t session_id = SandboxSessionId(sandbox);
+  {
+    absl::MutexLock lock(mutex_);
+    EnsureActiveSessionLocked(sandbox, session_id, &stale_host_ptrs);
+    auto [it, inserted] = retained_.try_emplace(
+        BindingKey{&sandbox, session_id, context, std::string(name)},
+        RetainedBuffer{remote_ptr, bytes});
+    if (!inserted) {
+      CHECK_EQ(it->second.remote_ptr, remote_ptr)
+          << "RetainPointer overwriting previously retained pointer for '"
+          << name << "' without prior ClearBindings (old: 0x"
+          << absl::Hex(it->second.remote_ptr) << ", new: 0x"
+          << absl::Hex(remote_ptr) << ")";
+      it->second.bytes = bytes;
+    }
+  }
+  for (void* ptr : stale_host_ptrs) {
+    std::free(ptr);
   }
 }
 
-void ContextBindingRegistry::ClearBindings(sapi::SandboxBase& sandbox,
+void ContextBindingRegistry::ClearBindings(const sapi::SandboxBase& sandbox,
                                            const void* absl_nullable context) {
   if (context == nullptr) return;
 
-  // Use sets to deduplicate buffers and prevent double-freeing if multiple
-  // bindings point to the same host or remote pointer.
-  // NOTE: This could be improved/optimized to a stack-allocated flat set
-  // (e.g., absl::InlinedVector) to eliminate heap allocations during teardown
-  // if we find it necessary.
+  // Use a set to deduplicate remote buffers and prevent double-freeing if
+  // multiple bindings point to the same remote pointer.
   absl::flat_hash_set<void*> remote_ptrs_to_free;
-  absl::flat_hash_set<void*> host_ptrs_to_free;
+  std::vector<void*> host_ptrs_to_free;
+  const uint64_t session_id = SandboxSessionId(sandbox);
   {
     absl::MutexLock lock(mutex_);
+    EnsureActiveSessionLocked(sandbox, session_id, &host_ptrs_to_free);
+    auto of_context = [&](const auto& entry) {
+      return entry.first.sandbox == &sandbox &&
+             entry.first.session_id == session_id &&
+             entry.first.context == context;
+    };
 
-    for (auto it = sizes_.begin(); it != sizes_.end();) {
-      if (it->first.first == context) {
-        sizes_.erase(it++);
-      } else {
-        ++it;
-      }
-    }
+    absl::erase_if(sizes_, of_context);
 
-    for (auto it = retained_.begin(); it != retained_.end();) {
-      if (it->first.first == context) {
-        void* ptr = reinterpret_cast<void*>(it->second.remote_ptr);
-        if (ptr != nullptr) {
-          remote_ptrs_to_free.insert(ptr);
-        }
-        retained_.erase(it++);
-      } else {
-        ++it;
+    absl::erase_if(retained_, [&](const auto& entry) {
+      if (!of_context(entry)) {
+        return false;
       }
-    }
+      remote_ptrs_to_free.insert(
+          reinterpret_cast<void*>(entry.second.remote_ptr));
+      return true;
+    });
 
-    for (auto it = bound_host_buffers_.begin();
-         it != bound_host_buffers_.end();) {
-      if (it->first.first == context) {
-        if (it->second.host_ptr != nullptr) {
-          host_ptrs_to_free.insert(it->second.host_ptr);
-        }
-        bound_host_buffers_.erase(it++);
-      } else {
-        ++it;
+    absl::erase_if(bound_host_buffers_, [&](const auto& entry) {
+      if (!of_context(entry)) {
+        return false;
       }
-    }
+      host_ptrs_to_free.push_back(entry.second.host_ptr);
+      host_ptrs_to_free.insert(host_ptrs_to_free.end(),
+                               entry.second.retired.begin(),
+                               entry.second.retired.end());
+      return true;
+    });
   }
 
   // Free host and remote memory buffers outside mutex_ to avoid holding
@@ -162,37 +238,55 @@ void ContextBindingRegistry::ClearBindings(sapi::SandboxBase& sandbox,
   }
 }
 
-std::optional<ContextBindingRegistry::BoundHostBuffer>
-ContextBindingRegistry::GetBoundHostBuffer(const void* absl_nonnull context,
-                                           absl::string_view name) {
-  CHECK_NE(context, nullptr)
-      << "GetBoundHostBuffer called with null context for '" << name << "'";
-  absl::MutexLock lock(mutex_);
-  auto it = bound_host_buffers_.find({context, std::string(name)});
-  if (it == bound_host_buffers_.end()) return std::nullopt;
-  return it->second;
+void ContextBindingRegistry::ForgetSandbox(const sapi::SandboxBase& sandbox) {
+  std::vector<void*> host_ptrs_to_free;
+  {
+    absl::MutexLock lock(mutex_);
+    active_session_.erase(&sandbox);
+    EraseSandboxEntriesLocked(sandbox, &host_ptrs_to_free);
+  }
+  for (void* host_ptr : host_ptrs_to_free) {
+    std::free(host_ptr);
+  }
 }
 
-void ContextBindingRegistry::BindHostBuffer(const void* absl_nonnull context,
+void* ContextBindingRegistry::HostBufferFor(const sapi::SandboxBase& sandbox,
+                                            const void* absl_nonnull context,
                                             absl::string_view name,
                                             uintptr_t remote_ptr,
-                                            void* absl_nonnull host_ptr,
                                             size_t bytes) {
   CHECK_NE(context, nullptr)
-      << "BindHostBuffer called with null context for '" << name << "'";
-  CHECK_NE(host_ptr, nullptr)
-      << "BindHostBuffer called with null host_ptr for '" << name << "'";
-
-  absl::MutexLock lock(mutex_);
-  auto [it, inserted] = bound_host_buffers_.try_emplace(
-      std::make_pair(context, std::string(name)),
-      BoundHostBuffer{remote_ptr, host_ptr, bytes});
-  if (!inserted) {
-    if (it->second.host_ptr != host_ptr) {
-      std::free(it->second.host_ptr);
+      << "HostBufferFor called with null context for '" << name << "'";
+  std::vector<void*> stale_host_ptrs;
+  void* host_ptr = nullptr;
+  const uint64_t session_id = SandboxSessionId(sandbox);
+  {
+    absl::MutexLock lock(mutex_);
+    EnsureActiveSessionLocked(sandbox, session_id, &stale_host_ptrs);
+    BoundHostBuffer& buf = bound_host_buffers_[HostBufferKey{
+        &sandbox, session_id, context, std::string(name), remote_ptr}];
+    if (buf.host_ptr == nullptr || bytes > buf.alloc_bytes) {
+      // Grow geometrically, so that the retired copies of a growing remote
+      // buffer use less memory than the current copy.
+      size_t alloc_bytes = std::max<size_t>(bytes, 1);
+      if (buf.alloc_bytes <= SIZE_MAX / 2) {
+        alloc_bytes = std::max(alloc_bytes, 2 * buf.alloc_bytes);
+      }
+      void* fresh = std::calloc(alloc_bytes, 1);
+      CHECK_NE(fresh, nullptr)
+          << "Out of memory for the host copy of '" << name << "'";
+      if (buf.host_ptr != nullptr) {
+        buf.retired.push_back(buf.host_ptr);
+      }
+      buf.host_ptr = fresh;
+      buf.alloc_bytes = alloc_bytes;
     }
-    it->second = BoundHostBuffer{remote_ptr, host_ptr, bytes};
+    host_ptr = buf.host_ptr;
   }
+  for (void* ptr : stale_host_ptrs) {
+    std::free(ptr);
+  }
+  return host_ptr;
 }
 
 void SyncFromSandboxToHost(sapi::SandboxBase& sandbox, uintptr_t remote_ptr,

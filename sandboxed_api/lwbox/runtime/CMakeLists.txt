@@ -104,6 +104,7 @@ target_link_libraries(sapi_lwbox_runtime
     absl::log
     absl::no_destructor
     absl::node_hash_map
+    absl::nullability
     absl::span
     absl::status
     absl::statusor

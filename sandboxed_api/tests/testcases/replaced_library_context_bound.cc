@@ -18,7 +18,7 @@ ContextWithSandboxOwnedBuffer* create_context_with_sb_buffer() {
   ctx->base.data = 10;
   memset(ctx->buff_inline, 0, sizeof(ctx->buff_inline));
   memcpy(ctx->buff_inline, "hello", 5);
-  ctx->buff_null_terminated = (char*)calloc(6, sizeof(char));
+  ctx->buff_null_terminated = (char*)calloc(64, sizeof(char));
   memcpy(ctx->buff_null_terminated, "world", 5);
   return ctx;
 }
@@ -40,6 +40,13 @@ const char* get_buff_inline(ContextWithSandboxOwnedBuffer* context) {
 const char* get_buff_null_terminated(ContextWithSandboxOwnedBuffer* context) {
   if (context == nullptr) return nullptr;
   return context->buff_null_terminated;
+}
+
+void set_buff_null_terminated(ContextWithSandboxOwnedBuffer* context,
+                              const char* new_str) {
+  if (context == nullptr || new_str == nullptr) return;
+  strncpy(context->buff_null_terminated, new_str, 63);
+  context->buff_null_terminated[63] = '\0';
 }
 
 void destroy_context_with_sb_buffer(ContextWithSandboxOwnedBuffer* context) {
@@ -97,7 +104,8 @@ ContextWithSizedAfterDecoding* create_context_sized_after_decoding(
   context->decoded_sizes.width = decoded_width;
   context->decoded_sizes.height = decoded_height;
 
-  context->char_buff = (char*)calloc(decoded_size, sizeof(char));
+  context->char_buff =
+      (char*)calloc(decoded_size > 64 ? decoded_size : 64, sizeof(char));
   memcpy(context->char_buff, data_to_decode + 2, decoded_size);
 
   context->unsigned_int_buff = nullptr;
@@ -131,6 +139,17 @@ void increment_buff_sized_after_decoding(
   for (size_t i = 0; i < decoded_size; ++i) {
     context->char_buff[i]++;
   }
+}
+
+void resize_buff_sized_after_decoding(ContextWithSizedAfterDecoding* context,
+                                      const char* new_data, size_t new_width,
+                                      size_t new_height) {
+  if (context == nullptr || new_data == nullptr) return;
+  size_t new_size = new_width * new_height;
+  if (new_size > 64) return;
+  context->decoded_sizes.width = new_width;
+  context->decoded_sizes.height = new_height;
+  memcpy(context->char_buff, new_data, new_size);
 }
 
 const char* get_buff_sized_after_decoding(

@@ -359,9 +359,9 @@ TEST(EmitHostSrcTest, SizedByBindingSubstitutesDollarReferencesWithGetSize) {
       *src,
       AllOf(
           ContainsRegex(
-              R"(sapi::lwbox::CheckedMultiply\(\s*sapi::lwbox::CheckedMultiply\(\s*sapi::lwbox::ContextBindingRegistry::Instance\(\)->GetSize\(\s*ctx,\s*"frame_size"\),\s*sapi::lwbox::ContextBindingRegistry::Instance\(\)->GetSize\(\s*ctx,\s*"channels"\)\),\s*2\))"),
+              R"(sapi::lwbox::CheckedMultiply\(\s*sapi::lwbox::CheckedMultiply\(\s*sapi::lwbox::ContextBindingRegistry::Instance\(\)->GetSize\(\s*\*sandbox,\s*ctx,\s*"frame_size"\),\s*sapi::lwbox::ContextBindingRegistry::Instance\(\)->GetSize\(\s*\*sandbox,\s*ctx,\s*"channels"\)\),\s*2\))"),
           ContainsRegex(
-              R"(ContextBindingRegistry::Instance\(\)->GetSize\(ctx,\s*"header_size"\))"),
+              R"(ContextBindingRegistry::Instance\(\)->GetSize\(\s*\*sandbox,\s*ctx,\s*"header_size"\))"),
           Not(HasSubstr("\"64\""))));
 }
 
@@ -1661,13 +1661,15 @@ TEST(EmitHostSrcTest,
   ASSERT_THAT(src, IsOk());
   EXPECT_THAT(
       *src,
-      AllOf(HasSubstr("#include <vector>"),
-            HasSubstr("sapi::lwbox::ReadNullTerminatedArray(*sandbox, "
-                      "sapi_sb_ptr,"),
-            HasSubstr("sizeof(*sapi_returned_sb_ptr))"),
-            HasSubstr("sapi_remote_arr.size() - sizeof(*sapi_returned_sb_ptr)"),
-            HasSubstr("calloc(sapi_remote_arr.size(), sizeof(char))"),
-            Not(HasSubstr("GetCString"))));
+      AllOf(
+          HasSubstr("#include <vector>"),
+          ContainsRegex(
+              R"(sapi::lwbox::ReadNullTerminatedArray\(\s*\*sandbox,\s*sapi_sb_ptr,\s*sizeof\(\*sapi_returned_sb_ptr\)\))"),
+          ContainsRegex(
+              R"(HostBufferFor\(\s*\*sandbox,\s*ctx,\s*"sapi_ret_arg",\s*sapi_sb_ptr,\s*sapi_remote_arr\.size\(\)\))"),
+          HasSubstr("memcpy(sapi_host_copy, sapi_remote_arr.data(), "
+                    "sapi_remote_arr.size());"),
+          Not(HasSubstr("GetCString"))));
 }
 TEST(EmitHostSrcTest,
      StructSyncNonCharNullTerminatedMemberUsesNullTerminatedByteSize) {
@@ -2014,9 +2016,8 @@ TEST(EmitHostSrcTest,
               R"(const size_t sapi_post_size_data =\s*\(inout_len == nullptr\s*\?\s*0\s*:\s*sandbox->CheckedMultiply\(\s*sizeof\(\*data\),\s*sapi::lwbox::CheckedToSizeT\(\*inout_len\)\)\);)"),
           HasSubstr("CHECK_LE(sapi_post_size_data, sapi_cap_data);"),
           HasSubstr("if (sapi_post_size_data > 0)"),
-          HasSubstr("RetainPointer(\n"
-                    "        ctx, \"payload\", sapi_tmp_data.GetRemoteValue(), "
-                    "sapi_cap_data)")));
+          ContainsRegex(
+              R"(RetainPointer\(\s*\*sandbox,\s*ctx,\s*"payload",\s*sapi_tmp_data\.GetRemoteValue\(\),\s*sapi_cap_data\))")));
 }
 
 TEST(EmitHostSrcTest,
@@ -2246,21 +2247,18 @@ TEST(EmitHostSrcTest,
   ASSERT_THAT(src, IsOk());
   EXPECT_THAT(
       *src,
-      AllOf(HasSubstr("sandbox->Check(sandbox->Allocate(&sapi_arr, "
-                      "/*automatic_free=*/false));"),
-            HasSubstr("memset(reinterpret_cast<char*>(slices[sapi_i].label) +\n"
-                      "                   sapi_cap_slices_label[sapi_i] -\n"
-                      "                   sizeof(*(slices[sapi_i].label)),\n"
-                      "               0, sizeof(*(slices[sapi_i].label)));"),
-            HasSubstr("sapi::lwbox::ContextBindingRegistry::Instance()"
-                      "->RetainPointer(\n"
-                      "            sapi_ret_arg.GetValue(), "
-                      "absl::StrCat(\"slices->data_\", sapi_i),\n"
-                      "            sapi_remote_slices_data[sapi_i], "
-                      "sapi_cap_slices_data[sapi_i]);"),
-            HasSubstr("sandbox->Check(sandbox->rpc_channel()->Free(\n"
-                      "            reinterpret_cast<void*>("
-                      "sapi_remote_slices_data[sapi_i])));")));
+      AllOf(
+          HasSubstr("sandbox->Check(sandbox->Allocate(&sapi_arr, "
+                    "/*automatic_free=*/false));"),
+          HasSubstr("memset(reinterpret_cast<char*>(slices[sapi_i].label) +\n"
+                    "                   sapi_cap_slices_label[sapi_i] -\n"
+                    "                   sizeof(*(slices[sapi_i].label)),\n"
+                    "               0, sizeof(*(slices[sapi_i].label)));"),
+          ContainsRegex(
+              R"(ContextBindingRegistry::Instance\(\)\s*->RetainPointer\(\s*\*sandbox,\s*sapi_ret_arg\.GetValue\(\),\s*absl::StrCat\("slices->data_",\s*sapi_i\),\s*sapi_remote_slices_data\[sapi_i\],\s*sapi_cap_slices_data\[sapi_i\]\);)"),
+          HasSubstr("sandbox->Check(sandbox->rpc_channel()->Free(\n"
+                    "            reinterpret_cast<void*>("
+                    "sapi_remote_slices_data[sapi_i])));")));
 }
 
 TEST(EmitHostSrcTest,
@@ -3161,6 +3159,107 @@ TEST(EmitHostSrcTest, CompileCheckedSizeExprRejectsUncheckableOperators) {
           Not(HasSubstr("CheckedToSizeT(std::max(total, parts * 2))")),
           Not(HasSubstr("CheckedToSizeT(lens[parts - 1])")),
           Not(HasSubstr("CheckedToSizeT(1'000 + (total & parts))"))));
+}
+
+TEST(EmitHostSrcTest,
+     CopyFromAndBindOutPtrRecomputesSizeAndGuardsNullableOutparam) {
+  ir::Parameter ret{
+      .name = "sapi_ret_arg",
+      .type = PointerTo(ScalarType("const int")),
+      .is_return_value = true,
+      .payload =
+          ir::BufferParam{
+              .direction = PointerDir::kOut,
+              // Parentheses must not drop the null check of `out_count`.
+              .bounds = ElemCount("(*out_count)"),
+              .context_bound =
+                  ContextBoundAnnotations{
+                      .copy_from_and_bind =
+                          CopyFromAndBindOutPtr{
+                              .context = "ctx",
+                              .binding_name = "decoded_ints",
+                          },
+                  },
+          },
+  };
+  ir::Parameter ctx_param{
+      .name = "ctx",
+      .type = PointerTo(VoidType()),
+      .payload =
+          ir::OpaquePointerParam{.direction = PointerDir::kSandboxOpaque},
+  };
+  ir::Parameter out_count =
+      BufferArg("out_count", ScalarType("int"), PointerDir::kOut,
+                ir::bounds::Singleton{});
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "decode_ctx_ints",
+      .return_value = std::move(ret),
+      .parameters = {std::move(ctx_param), std::move(out_count)},
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          ContainsRegex(
+              R"(size_t sapi_binding_size =\s*sandbox->CheckedMultiply\(\s*sizeof\(\*sapi_returned_sb_ptr\),\s*\(\(out_count == nullptr\s*\?\s*0\s*:\s*sapi::lwbox::CheckedToSizeT\(\*out_count\)\)\)\);)"),
+          ContainsRegex(
+              R"(HostBufferFor\(\s*\*sandbox,\s*ctx,\s*"decoded_ints",\s*sapi_sb_ptr,\s*sapi_binding_size\))"),
+          ContainsRegex(
+              R"(SyncFromSandboxToHost\(\s*\*sandbox,\s*sapi_sb_ptr,\s*sapi_host_copy,\s*sapi_binding_size\))")));
+}
+
+// A bound return buffer sized by an out-parameter reads its size from that
+// out-parameter. A null out-parameter gives a size of 0.
+TEST(EmitHostSrcTest, CopyFromAndBindReturnSizedByOutparamReadsOutparam) {
+  auto host_src_for = [](ir::BufferBounds bounds) {
+    ir::Parameter ret{
+        .name = "sapi_ret_arg",
+        .type = PointerTo(ScalarType("const int")),
+        .is_return_value = true,
+        .payload =
+            ir::BufferParam{
+                .direction = PointerDir::kOut,
+                .bounds = std::move(bounds),
+                .context_bound =
+                    ContextBoundAnnotations{
+                        .copy_from_and_bind =
+                            CopyFromAndBindOutPtr{
+                                .context = "ctx",
+                                .binding_name = "ints",
+                            },
+                    },
+            },
+    };
+    ir::Parameter ctx_param{
+        .name = "ctx",
+        .type = PointerTo(VoidType()),
+        .payload =
+            ir::OpaquePointerParam{.direction = PointerDir::kSandboxOpaque},
+    };
+    return HostSrc(ir::Function{
+        .name = "get_ints",
+        .return_value = std::move(ret),
+        .parameters = {std::move(ctx_param),
+                       BufferArg("out_count", ScalarType("size_t"),
+                                 PointerDir::kOut, ir::bounds::Singleton{})},
+    });
+  };
+
+  absl::StatusOr<std::string> elem_src = host_src_for(
+      ir::bounds::ElemSizedByOutparam{.outparam_name = "out_count"});
+  ASSERT_THAT(elem_src, IsOk());
+  EXPECT_THAT(
+      *elem_src,
+      ContainsRegex(
+          R"(size_t sapi_binding_size =\s*\(out_count == nullptr\s*\?\s*0\s*:\s*sandbox->CheckedMultiply\(\s*sizeof\(\*sapi_returned_sb_ptr\),\s*sapi::lwbox::CheckedToSizeT\(\*out_count\)\)\);)"));
+
+  absl::StatusOr<std::string> byte_src = host_src_for(
+      ir::bounds::ByteSizedByOutparam{.outparam_name = "out_count"});
+  ASSERT_THAT(byte_src, IsOk());
+  EXPECT_THAT(
+      *byte_src,
+      ContainsRegex(
+          R"(size_t sapi_binding_size =\s*\(out_count == nullptr\s*\?\s*0\s*:\s*sapi::lwbox::CheckedToSizeT\(\*out_count\)\);)"));
 }
 
 TEST(EmitHostSrcTest, OutSlotsAndStructSyncWithCallbacksOrOpaqueUsePtrBoth) {

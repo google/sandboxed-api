@@ -92,66 +92,108 @@ namespace sapi {
 namespace lwbox {
 
 // Thread-safe runtime registry for context-bound parameter sizes and retained
-// buffers.
+// buffers, scoped by `(sandbox, session_id, context, name)` so distinct sandbox
+// instances and restarted sessions cannot share or cross-evict bindings.
 //
 // Exists because some C APIs split a value's producer and consumer across
 // separate calls: a size or handle is established by one call and is only
 // needed by a later one (e.g. opus_encoder_create() yields an encoder whose
 // frame size a subsequent opus_encode() must know). There is no single call
-// scope that can own such a value, so it is keyed here on the opaque context
-// pointer that ties the calls together and released by ClearBindings().
+// scope that can own such a value, so it is keyed here on the sandbox session
+// and opaque context pointer that tie the calls together and released by
+// ClearBindings().
 class ContextBindingRegistry {
  public:
   static ContextBindingRegistry* Instance();
 
-  // Binds a primitive size or length value to a context pointer + label.
+  // Binds a primitive size or length value to a context pointer + label within
+  // `sandbox`'s active session.
   // Returns the previously bound size if one existed, or std::nullopt if newly
   // bound.
   // CHECK-fails if context is null.
-  std::optional<size_t> BindSize(const void* absl_nonnull context,
+  std::optional<size_t> BindSize(const sapi::SandboxBase& sandbox,
+                                 const void* absl_nonnull context,
                                  absl::string_view name, size_t size);
 
-  // Retrieves a previously bound primitive size.
+  // Retrieves a previously bound primitive size in `sandbox`'s active session.
   // CHECK-fails if missing or if context is null.
-  size_t GetSize(const void* absl_nonnull context, absl::string_view name);
+  size_t GetSize(const sapi::SandboxBase& sandbox,
+                 const void* absl_nonnull context, absl::string_view name);
 
-  // Retains a remote buffer pointer associated with {context, name}.
-  // If remote_ptr == 0, this call is safely treated as a no-op.
+  // Retains a remote buffer pointer associated with {sandbox, session, context,
+  // name}. If remote_ptr == 0, this call is safely treated as a no-op.
   // CHECK-fails if context is null or if a different remote pointer is already
-  // retained for {context, name} without prior ClearBindings.
-  void RetainPointer(const void* absl_nonnull context, absl::string_view name,
+  // retained for {sandbox, session, context, name} without prior ClearBindings.
+  void RetainPointer(const sapi::SandboxBase& sandbox,
+                     const void* absl_nonnull context, absl::string_view name,
                      uintptr_t remote_ptr, size_t bytes);
 
   // Clears all bindings and retained remote buffers for a given context
-  // pointer. Safely no-ops if context is null (matching free(nullptr)
-  // teardown semantics).
+  // pointer in `sandbox`'s active session. Safely no-ops if context is null
+  // (matching free(nullptr) teardown semantics).
   // CHECK-fails if the sandbox RPCChannel is null when remote buffers are
   // retained or if freeing retained remote buffers fails.
-  void ClearBindings(sapi::SandboxBase& sandbox,
+  void ClearBindings(const sapi::SandboxBase& sandbox,
                      const void* absl_nullable context);
 
-  struct BoundHostBuffer {
-    uintptr_t remote_ptr = 0;
-    void* host_ptr = nullptr;
-    size_t bytes = 0;
-  };
+  // Drops all in-memory bindings and frees bound host buffers held on behalf of
+  // `sandbox` (for example on sandbox destruction or session teardown). Does
+  // not issue RPC `Free` calls to the sandboxee.
+  void ForgetSandbox(const sapi::SandboxBase& sandbox);
 
-  // Looks up an existing bound host copy buffer for {context, name}.
-  // Returns std::nullopt if no buffer is bound. CHECK-fails if context is null.
-  std::optional<BoundHostBuffer> GetBoundHostBuffer(
-      const void* absl_nonnull context, absl::string_view name);
-
-  // Binds a newly allocated host copy buffer to {context, name}, freeing any
-  // previous host copy buffer for this binding. Takes ownership of `host_ptr`,
-  // which must be allocated with `std::malloc` (as it will be freed with
-  // `std::free`).
-  // CHECK-fails if context or host_ptr is null.
-  void BindHostBuffer(const void* absl_nonnull context, absl::string_view name,
-                      uintptr_t remote_ptr, void* absl_nonnull host_ptr,
-                      size_t bytes);
+  // Returns a host buffer of at least `bytes` bytes for the sandboxee buffer at
+  // `remote_ptr`, bound to {sandbox, session, context, name, remote_ptr}.
+  // Keying on `remote_ptr` gives distinct remote buffers returned by the same
+  // function (for example, per-row getters) distinct host buffers. The first
+  // call allocates the buffer. A call that needs more room allocates
+  // `max(bytes, 2 * capacity)` bytes and keeps the old buffer until
+  // ClearBindings, ForgetSandbox, or a session change, so that pointers from
+  // earlier calls stay valid. The caller copies the data into the buffer.
+  // CHECK-fails if context is null or the allocation fails.
+  void* HostBufferFor(const sapi::SandboxBase& sandbox,
+                      const void* absl_nonnull context, absl::string_view name,
+                      uintptr_t remote_ptr, size_t bytes);
 
  private:
-  ContextBindingRegistry() = default;
+  friend class absl::NoDestructor<ContextBindingRegistry>;
+
+  struct BindingKey {
+    const sapi::SandboxBase* sandbox;
+    uint64_t session_id;
+    const void* context;
+    std::string name;
+
+    friend bool operator==(const BindingKey&, const BindingKey&) = default;
+    template <typename H>
+    friend H AbslHashValue(H h, const BindingKey& key) {
+      return H::combine(std::move(h), key.sandbox, key.session_id, key.context,
+                        key.name);
+    }
+  };
+
+  struct HostBufferKey {
+    const sapi::SandboxBase* sandbox;
+    uint64_t session_id;
+    const void* context;
+    std::string name;
+    uintptr_t remote_ptr;
+
+    friend bool operator==(const HostBufferKey&,
+                           const HostBufferKey&) = default;
+    template <typename H>
+    friend H AbslHashValue(H h, const HostBufferKey& key) {
+      return H::combine(std::move(h), key.sandbox, key.session_id, key.context,
+                        key.name, key.remote_ptr);
+    }
+  };
+
+  // A host copy of a sandboxee buffer. `retired` holds the smaller copies that
+  // it replaced, because earlier callers can still use them.
+  struct BoundHostBuffer {
+    void* host_ptr = nullptr;
+    size_t alloc_bytes = 0;
+    std::vector<void*> retired;
+  };
 
   // TODO(b/491828958): Consider also recording `void* host_ptr` here if we
   // chain `SANDBOX_RETAIN_AND_BIND` into `SANDBOX_COPY_FROM_AND_BIND_OUT_PTR`
@@ -163,13 +205,31 @@ class ContextBindingRegistry {
     size_t bytes;
   };
 
+  ContextBindingRegistry() = default;
+
+  // Makes `session_id` the active session of `sandbox`. If the session changed,
+  // drops the entries of the earlier session and adds their host buffers to
+  // `stale_ptrs_to_free`. CHECK-fails on an older or terminated session. The
+  // caller gets `session_id` before it locks `mutex_`, because the lookup can
+  // wait for the sandboxee.
+  void EnsureActiveSessionLocked(const sapi::SandboxBase& sandbox,
+                                 uint64_t session_id,
+                                 std::vector<void*>* stale_ptrs_to_free)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  // Drops all entries of `sandbox` and adds their host buffers to
+  // `host_ptrs_to_free`. Does not free retained sandboxee buffers.
+  void EraseSandboxEntriesLocked(const sapi::SandboxBase& sandbox,
+                                 std::vector<void*>* host_ptrs_to_free)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+
   absl::Mutex mutex_;
-  absl::node_hash_map<std::pair<const void*, std::string>, size_t> sizes_
+  absl::flat_hash_map<const sapi::SandboxBase*, uint64_t> active_session_
       ABSL_GUARDED_BY(mutex_);
-  absl::node_hash_map<std::pair<const void*, std::string>, RetainedBuffer>
-      retained_ ABSL_GUARDED_BY(mutex_);
-  absl::node_hash_map<std::pair<const void*, std::string>, BoundHostBuffer>
-      bound_host_buffers_ ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_map<BindingKey, size_t> sizes_ ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_map<BindingKey, RetainedBuffer> retained_
+      ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_map<HostBufferKey, BoundHostBuffer> bound_host_buffers_
+      ABSL_GUARDED_BY(mutex_);
 };
 
 // Thread-safe registry for caching remote static/global C-strings in host
