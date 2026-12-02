@@ -30,7 +30,9 @@
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
+#include "clang/AST/DeclBase.h"
 #include "clang/AST/Type.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Basic/Diagnostic.h"
@@ -151,6 +153,27 @@ std::string GetOutputFilename(absl::string_view source_file) {
 }
 
 // Called during HandleTranslationUnit
+bool GeneratorASTVisitor::VisitDecl(clang::Decl* decl) {
+  if (!options_.sandboxed_library_gen) {
+    return true;
+  }
+  // A `SANDBOX_ANNOTATE_*` wrapper is an annotation even without a sandbox
+  // attribute, for example for a struct with callback typedef fields only.
+  if (const auto* func = llvm::dyn_cast<clang::FunctionDecl>(decl);
+      func != nullptr && func->getIdentifier() != nullptr &&
+      func->getName().starts_with("sandbox_annotation_")) {
+    annotated_decls_.push_back(decl);
+    return true;
+  }
+  for (const auto* attr : decl->specific_attrs<clang::AnnotateAttr>()) {
+    if (!attr->isInherited() && attr->getAnnotation() == "sandbox") {
+      annotated_decls_.push_back(decl);
+      break;
+    }
+  }
+  return true;
+}
+
 bool GeneratorASTVisitor::VisitTypeDecl(clang::TypeDecl* decl) {
   type_collector_.RecordOrderedTypeDeclarations(decl);
   if (auto* typedef_decl = llvm::dyn_cast<clang::TypedefNameDecl>(decl)) {
@@ -243,6 +266,12 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
     return;
   }
 
+  // All sandbox annotations of a library must be in its first input file.
+  for (const clang::Decl* decl : visitor_.annotated_decls()) {
+    ReportIfError(context, decl->getLocation(),
+                  emitter_.CheckInFirstInputFile(*decl));
+  }
+
   for (auto& [parse_ctx, includes] : emitter_.collected_includes()) {
     for (auto& include : includes) {
       emitter_.AddIncludes(&include);
@@ -260,6 +289,7 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
 
   absl::flat_hash_set<std::string> thunk_targets;
   absl::flat_hash_set<const clang::FunctionDecl*> seen_canonical_decls;
+  absl::flat_hash_set<const clang::FunctionDecl*> thunk_funcs;
   for (clang::FunctionDecl* func : visitor_.functions()) {
     if (func->getIdentifier() != nullptr &&
         func->getName().starts_with("sandbox_annotation_")) {
@@ -284,7 +314,9 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
     for (const clang::FunctionDecl* redecl : func->redecls()) {
       check_one(redecl);
     }
-    if (!is_thunk) {
+    if (is_thunk) {
+      thunk_funcs.insert(func);
+    } else {
       seen_canonical_decls.insert(func->getCanonicalDecl());
     }
   }
@@ -347,14 +379,21 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
     ReportIfError(context, func->getBeginLoc(), status);
   }
 
-  for (clang::FunctionDecl* func : visitor_.functions()) {
-    if (func->getIdentifier() != nullptr &&
-        func->getName().starts_with("sandbox_annotation_")) {
-      continue;
+  // Add the thunks after the other input-file functions for the same reason: a
+  // thunk declaration (for example a `static` forward declaration) can precede
+  // its target in the translation unit.
+  for (const bool add_thunks : {false, true}) {
+    for (clang::FunctionDecl* func : visitor_.functions()) {
+      if ((func->getIdentifier() != nullptr &&
+           func->getName().starts_with("sandbox_annotation_")) ||
+          thunk_funcs.contains(func) != add_thunks) {
+        continue;
+      }
+      absl::Status status = emitter_.AddFunction(func);
+      ReportIfError(context, func->getBeginLoc(), status);
     }
-    absl::Status status = emitter_.AddFunction(func);
-    ReportIfError(context, func->getBeginLoc(), status);
   }
+  emitter_.EndTranslationUnit();
 }
 
 // Called at the start of processing an input file, before
@@ -643,8 +682,6 @@ bool GeneratorFactory::runInvocation(
            "__builtin_ia32_ttcmmimfp16ps_internal=",
            "__builtin_ia32_ttcmmrlfp16ps_internal=",
            "__builtin_ia32_ttdpbf16ps_internal=",
-           "__builtin_ia32_ttdpbf16ps_internal=",
-           "__builtin_ia32_ttdpfp16ps_internal=",
            "__builtin_ia32_ttdpfp16ps_internal=",
            "__builtin_ia32_ttmmultf32ps_internal=",
            "__builtin_ia32_ttransposed_internal=",
@@ -657,33 +694,33 @@ bool GeneratorFactory::runInvocation(
            "__PRFCHWINTRIN_H",
        }) {
     options.addMacroDef(def);
-    // To avoid code to include header with compiler intrinsics, undefine a few
-    // key pre-defines.
-    for (
-        const auto& undef : {
-            // ARM ISA (see
-            // https://developer.arm.com/documentation/101028/0010/Feature-test-macros)
-            "__ARM_NEON",
-            "__ARM_NEON__",
-            // Intel
-            "__AVX__",
-            "__AVX2__",
-            "__AVX512BW__",
-            "__AVX512CD__",
-            "__AVX512DQ__",
-            "__AVX512F__",
-            "__AVX512VL__",
-            "__SSE__",
-            "__SSE2__",
-            "__SSE2_MATH__",
-            "__SSE3__",
-            "__SSE4_1__",
-            "__SSE4_2__",
-            "__SSE_MATH__",
-            "__SSSE3__",
-        }) {
-      options.addMacroUndef(undef);
-    }
+  }
+  // To avoid code including headers with compiler intrinsics, undefine a few
+  // key pre-defines.
+  for (
+      const auto& undef : {
+          // ARM ISA (see
+          // https://developer.arm.com/documentation/101028/0010/Feature-test-macros)
+          "__ARM_NEON",
+          "__ARM_NEON__",
+          // Intel
+          "__AVX__",
+          "__AVX2__",
+          "__AVX512BW__",
+          "__AVX512CD__",
+          "__AVX512DQ__",
+          "__AVX512F__",
+          "__AVX512VL__",
+          "__SSE__",
+          "__SSE2__",
+          "__SSE2_MATH__",
+          "__SSE3__",
+          "__SSE4_1__",
+          "__SSE4_2__",
+          "__SSE_MATH__",
+          "__SSSE3__",
+      }) {
+    options.addMacroUndef(undef);
   }
   return FrontendActionFactory::runInvocation(std::move(invocation), files,
                                               std::move(pch_container_ops),

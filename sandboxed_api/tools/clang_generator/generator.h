@@ -92,8 +92,8 @@ struct GeneratorOptions {
   // guard.
   std::string out_file = "out_file.cc";
   std::string sandboxee_src_out;  // Output path for the sandboxee's source file
-  std::string embed_dir;   // Directory with embedded includes
-  std::string embed_name;  // Identifier of the embed object
+  std::string embed_dir;          // Directory with embedded includes
+  std::string embed_name;         // Identifier of the embed object
 };
 
 class GeneratorASTVisitor
@@ -102,6 +102,7 @@ class GeneratorASTVisitor
   explicit GeneratorASTVisitor(const GeneratorOptions& options)
       : options_(options) {}
 
+  bool VisitDecl(clang::Decl* decl);
   bool VisitTypeDecl(clang::TypeDecl* decl);
   bool VisitFunctionDecl(clang::FunctionDecl* decl);
   bool VisitVarDecl(clang::VarDecl* decl);
@@ -125,6 +126,13 @@ class GeneratorASTVisitor
 
   const std::vector<clang::VarDecl*>& vars() const { return vars_; }
 
+  // Declarations that carry own (not inherited) sandbox attributes, and
+  // `SANDBOX_ANNOTATE_*` wrappers. Only collected in `sandboxed_library_gen`
+  // mode.
+  const std::vector<clang::Decl*>& annotated_decls() const {
+    return annotated_decls_;
+  }
+
  private:
   TypeCollector type_collector_;
   std::vector<clang::FunctionDecl*> functions_;
@@ -135,6 +143,7 @@ class GeneratorASTVisitor
   std::vector<clang::FunctionDecl*> included_header_functions_;
   std::vector<clang::TypedefNameDecl*> typedefs_;
   std::vector<clang::VarDecl*> vars_;
+  std::vector<clang::Decl*> annotated_decls_;
   const GeneratorOptions& options_;
 };
 
@@ -166,6 +175,7 @@ class GeneratorAction : public clang::ASTFrontendAction {
   }
 
   bool BeginSourceFileAction(clang::CompilerInstance& ci) override;
+  void EndSourceFileAction() override { emitter_.EndTranslationUnit(); }
 
   bool hasCodeCompletionSupport() const override { return false; }
 

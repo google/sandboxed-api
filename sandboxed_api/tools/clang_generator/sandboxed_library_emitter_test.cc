@@ -18,6 +18,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -1640,6 +1641,971 @@ TEST_F(SandboxedLibraryEmitterTest,
           std::make_unique<GeneratorAction>(&emitter, &options)),
       StatusIs(absl::StatusCode::kUnknown,
                HasSubstr("Tool invocation failed")));
+}
+
+// A redeclaration after the definition of a thunk must not carry sandbox
+// annotations: not the same thunk annotation again, not another thunk target,
+// and not other sandboxee thunk parameter annotations.
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsAnnotatedThunkRedeclarationsAfterDefinition) {
+  // Runs `code` as a standalone single-TU library.
+  auto run_standalone = [&](absl::string_view file,
+                            absl::string_view code) -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    return emitter.PostParseAllFiles();
+  };
+
+  constexpr absl::string_view kPostDefHostSame = R"cc(
+    extern "C" int pd_target_a(int x);
+    extern "C" [[clang::annotate("sandbox", "host_thunk", "pd_target_a")]]
+    int pd_helper(int x) {
+      return pd_target_a(x) + 1;
+    }
+    extern "C" [[clang::annotate("sandbox", "host_thunk", "pd_target_a")]]
+    int pd_helper(int x);
+  )cc";
+  constexpr absl::string_view kPostDefHostConflict = R"cc(
+    extern "C" int pd_target_a(int x);
+    extern "C" int pd_target_b(int x);
+    extern "C" [[clang::annotate("sandbox", "host_thunk", "pd_target_a")]]
+    int pd_helper(int x) {
+      return pd_target_a(x) + 1;
+    }
+    extern "C" [[clang::annotate("sandbox", "host_thunk", "pd_target_b")]]
+    int pd_helper(int x);
+  )cc";
+  constexpr absl::string_view kPostDefSbParamConflict = R"cc(
+    extern "C" int pd_sb_fn(int* p [[clang::annotate("sandbox", "inout_ptr")]]);
+    [[clang::annotate("sandbox", "sandboxee_thunk", "pd_sb_fn")]]
+    int pd_sb_fn_sb(int* p [[clang::annotate("sandbox", "in_ptr")]]) {
+      return pd_sb_fn(p);
+    }
+    int pd_sb_fn_sb(int* p [[clang::annotate("sandbox", "out_ptr")]]);
+  )cc";
+  EXPECT_THAT(run_standalone("post_def_host_same.cc", kPostDefHostSame),
+              Not(IsOk()));
+  EXPECT_THAT(run_standalone("post_def_host_conflict.cc", kPostDefHostConflict),
+              Not(IsOk()));
+  EXPECT_THAT(
+      run_standalone("post_def_sb_conflict.cc", kPostDefSbParamConflict),
+      Not(IsOk()));
+}
+
+// Under limit_scan_depth, a forward-declared thunk whose definition is in
+// an unvisited header still overrides its target.
+TEST_F(SandboxedLibraryEmitterTest,
+       ForwardDeclaredThunkTakesBodyFromUnvisitedHeader) {
+  AddCode("fwd_thunk_def.h", R"cc(
+    extern "C" int fwd_inc_helper(int x) {
+      return fwd_inc_target(x) + 41;
+    }
+  )cc");
+  GeneratorOptions options;
+  options.name = "MyLib";
+  options.sandboxed_library_gen = true;
+  options.limit_scan_depth = true;
+  options.in_files = {"fwd_inc_tu.cc"};
+  SandboxedLibraryEmitter emitter;
+  set_input_file("fwd_inc_tu.cc");
+  ASSERT_THAT(
+      RunFrontendAction(
+          R"cc(
+            extern "C" int fwd_inc_target(int x);
+            extern "C"
+                [[clang::annotate("sandbox", "host_thunk", "fwd_inc_target")]]
+                int fwd_inc_helper(int x);
+#include "fwd_thunk_def.h"
+          )cc",
+          std::make_unique<GeneratorAction>(&emitter, &options)),
+      IsOk());
+  ASSERT_THAT(emitter.PostParseAllFiles(), IsOk());
+  absl::StatusOr<std::string> host_src = emitter.EmitHostSrc(options);
+  ASSERT_THAT(host_src, IsOk());
+  EXPECT_THAT(*host_src, HasSubstr("fwd_inc_target(x) + 41"));
+}
+
+// Declarations that name different annotated callback typedefs for the same
+// parameter conflict, also without direct attributes and also when the
+// generator does not visit one of them.
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsRedeclarationsWithConflictingAnnotatedTypedefs) {
+  // Runs `code` as one translation unit. Under `limit_scan_depth`, the
+  // generator does not visit the declarations in the included headers.
+  auto run = [&](absl::string_view file, absl::string_view code,
+                 bool limit_scan_depth) -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    options.limit_scan_depth = limit_scan_depth;
+    options.in_files = {std::string(file)};
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    return emitter.PostParseAllFiles();
+  };
+  constexpr absl::string_view kCbIn = R"cc(
+    typedef void (*cb_in_t)(int* p [[clang::annotate(
+        "sandbox", "in_ptr")]] [[clang::annotate("sandbox", "elem_sized_by",
+                                                 "1")]]);
+  )cc";
+  constexpr absl::string_view kCbOut = R"cc(
+    typedef void (*cb_out_t)(int* p [[clang::annotate(
+        "sandbox", "out_ptr")]] [[clang::annotate("sandbox", "elem_sized_by",
+                                                  "1")]]);
+  )cc";
+
+  // Both declarations are visited.
+  EXPECT_THAT(run("td_visited.cc",
+                  absl::StrCat(kCbIn, kCbOut,
+                               "extern \"C\" void reg_td(cb_in_t cb);\n"
+                               "extern \"C\" void reg_td(cb_out_t cb);\n"),
+                  /*limit_scan_depth=*/false),
+              Not(IsOk()));
+
+  // The generator does not visit the header declaration.
+  AddCode("td_out.h", "extern \"C\" void reg_td_hdr(cb_out_t cb);\n");
+  EXPECT_THAT(run("td_unvisited.cc",
+                  absl::StrCat(kCbIn, kCbOut, "#include \"td_out.h\"\n",
+                               "extern \"C\" void reg_td_hdr(cb_in_t cb);\n"),
+                  /*limit_scan_depth=*/true),
+              Not(IsOk()));
+
+  // The same typedef in the header and in the annotation file is fine.
+  AddCode("td_in.h", "extern \"C\" void reg_td_same(cb_in_t cb);\n");
+  EXPECT_THAT(run("td_same.cc",
+                  absl::StrCat(kCbIn, "#include \"td_in.h\"\n",
+                               "extern \"C\" void reg_td_same(cb_in_t cb);\n"),
+                  /*limit_scan_depth=*/true),
+              IsOk());
+
+  // An inline callback with own annotations conflicts with an annotated
+  // callback typedef, in both orders.
+  constexpr absl::string_view kInlineIn =
+      "extern \"C\" void reg_mixed(void (*cb)(int* p "
+      "[[clang::annotate(\"sandbox\", \"in_ptr\")]] "
+      "[[clang::annotate(\"sandbox\", \"elem_sized_by\", \"1\")]]));\n";
+  constexpr absl::string_view kTypedefOut =
+      "extern \"C\" void reg_mixed(cb_out_t cb);\n";
+  EXPECT_THAT(
+      run("td_inline_first.cc", absl::StrCat(kCbOut, kInlineIn, kTypedefOut),
+          /*limit_scan_depth=*/false),
+      Not(IsOk()));
+  EXPECT_THAT(
+      run("td_typedef_first.cc", absl::StrCat(kCbOut, kTypedefOut, kInlineIn),
+          /*limit_scan_depth=*/false),
+      Not(IsOk()));
+
+  // An inline callback that only names an annotated pointee typedef conflicts
+  // with an annotated callback typedef.
+  constexpr absl::string_view kRowsCb = R"cc(
+    typedef const int* pt_b_t
+        [[clang::annotate("sandbox", "in_ptr")]] [[clang::annotate(
+            "sandbox", "elem_sized_by", "2")]];
+    typedef void (*cb_b_t)(const pt_b_t* rows
+                           [[clang::annotate("sandbox", "in_ptr")]]);
+    extern "C" void reg_rows(cb_b_t cb);
+  )cc";
+  ASSERT_THAT(run("td_rows_alone.cc", kRowsCb, /*limit_scan_depth=*/false),
+              IsOk());
+  EXPECT_THAT(
+      run("td_rows_inline.cc",
+          absl::StrCat(
+              kRowsCb,
+              "typedef const int* pt_a_t [[clang::annotate(\"sandbox\", "
+              "\"in_ptr\")]];\n"
+              "extern \"C\" void reg_rows(void (*cb)(const pt_a_t* "
+              "rows));\n"),
+          /*limit_scan_depth=*/false),
+      Not(IsOk()));
+}
+
+// A function is annotated in one place: at most one declaration carries own
+// sandbox attributes, also if two would carry the same ones. The conversion of
+// the whole function can take a parameter from another redeclaration, so it
+// does not show these conflicts.
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsRedeclarationsWithConflictingOwnParameterAnnotations) {
+  // Runs `code` as a standalone single-TU library.
+  auto run_standalone = [&](absl::string_view file,
+                            absl::string_view code) -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    return emitter.PostParseAllFiles();
+  };
+  constexpr absl::string_view kPointeeTypedef = R"cc(
+    typedef int* in_int_ptr_t [[clang::annotate("sandbox", "in_ptr")]];
+  )cc";
+  constexpr absl::string_view kInWithTypedef =
+      "extern \"C\" void own_f(in_int_ptr_t* pp "
+      "[[clang::annotate(\"sandbox\", \"in_ptr\")]]);\n";
+  constexpr absl::string_view kOutMalloc =
+      "extern \"C\" void own_f(int** pp [[clang::annotate(\"sandbox\", "
+      "\"out_ptr\")]] [[clang::annotate(\"sandbox\", "
+      "\"lifetime_malloc\")]]);\n";
+  EXPECT_THAT(
+      run_standalone("own_typedef_first.cc",
+                     absl::StrCat(kPointeeTypedef, kInWithTypedef, kOutMalloc)),
+      Not(IsOk()));
+  EXPECT_THAT(
+      run_standalone("own_raw_first.cc",
+                     absl::StrCat(kPointeeTypedef, kOutMalloc, kInWithTypedef)),
+      Not(IsOk()));
+
+  // An outer callback attribute conflicts with an inline callback prototype
+  // without it.
+  EXPECT_THAT(
+      run_standalone("own_callback.cc", R"cc(
+        extern "C" void own_g(
+            void (*cb)(const int* p [[clang::annotate("sandbox", "in_ptr")]]));
+        extern "C" void own_g([[clang::annotate(
+            "sandbox", "callback_idempotent")]] void (*cb)(const int* p));
+      )cc"),
+      Not(IsOk()));
+
+  // The same annotations again, and the same size annotation that names
+  // another parameter when the parameters are in another order.
+  constexpr absl::string_view kLenCap =
+      "extern \"C\" void own_h(char* buf [[clang::annotate(\"sandbox\", "
+      "\"out_ptr\")]] [[clang::annotate(\"sandbox\", \"elem_sized_by\", "
+      "\"len\")]], int len, int cap);\n";
+  constexpr absl::string_view kCapLen =
+      "extern \"C\" void own_h(char* buf [[clang::annotate(\"sandbox\", "
+      "\"out_ptr\")]] [[clang::annotate(\"sandbox\", \"elem_sized_by\", "
+      "\"len\")]], int cap, int len);\n";
+  ASSERT_THAT(run_standalone("own_len_cap.cc", kLenCap), IsOk());
+  EXPECT_THAT(
+      run_standalone("own_len_cap_twice.cc", absl::StrCat(kLenCap, kLenCap)),
+      Not(IsOk()));
+  EXPECT_THAT(run_standalone("own_swapped.cc", absl::StrCat(kLenCap, kCapLen)),
+              Not(IsOk()));
+}
+
+// The annotated declaration (the one with own sandbox attributes) must name
+// each annotated typedef that another declaration names. Otherwise the
+// conversion takes the parameter of the other declaration, which inherits only
+// the first sandbox attribute of the annotated one (or none, if it comes
+// first), and drops the others without an error.
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsAnnotatedTypedefsThatTheAnnotatedDeclarationDoesNotName) {
+  // Runs `code` as a standalone single-TU library.
+  auto run_standalone = [&](absl::string_view file,
+                            absl::string_view code) -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    return emitter.PostParseAllFiles();
+  };
+  constexpr absl::string_view kSugarTypedef = R"cc(
+    typedef int* sugar_ptr_t [[clang::annotate("sandbox", "in_ptr")]];
+  )cc";
+  // The later header declaration inherits only `in_ptr`.
+  EXPECT_THAT(
+      run_standalone(
+          "sugar_header_last.cc",
+          absl::StrCat(kSugarTypedef,
+                       "extern \"C\" void sugar_f(int** pp "
+                       "[[clang::annotate(\"sandbox\", \"in_ptr\")]] "
+                       "[[clang::annotate(\"sandbox\", \"elem_sized_by\", "
+                       "\"n\")]], int n);\n"
+                       "extern \"C\" void sugar_f(sugar_ptr_t* pp, int n);\n")),
+      Not(IsOk()));
+  // The earlier header declaration has no attributes, and `const` makes the
+  // pointer an input.
+  EXPECT_THAT(
+      run_standalone(
+          "sugar_header_first.cc",
+          absl::StrCat(kSugarTypedef,
+                       "extern \"C\" void sugar_g(const sugar_ptr_t* pp, int "
+                       "n);\n"
+                       "extern \"C\" void sugar_g(int* const* pp "
+                       "[[clang::annotate(\"sandbox\", \"in_ptr\")]] "
+                       "[[clang::annotate(\"sandbox\", \"elem_sized_by\", "
+                       "\"n\")]], int n);\n")),
+      Not(IsOk()));
+  // An earlier header declaration names an annotated callback typedef, and the
+  // annotated declaration puts an outer attribute on an inline prototype.
+  EXPECT_THAT(
+      run_standalone("callback_header_first.cc", R"cc(
+        typedef void (*ptr_cb_t)(const int* p
+                                 [[clang::annotate("sandbox", "in_ptr")]]);
+        extern "C" void cb_f(ptr_cb_t cb);
+        extern "C" void cb_f([[clang::annotate(
+            "sandbox", "callback_idempotent")]] void (*cb)(const int* p));
+      )cc"),
+      Not(IsOk()));
+}
+
+// A library header declaration that only names annotated typedefs (and has
+// unannotated pointer parameters) is not a conflict if the annotated
+// declaration names the same typedefs: in a later translation unit, and in the
+// same translation unit before the annotated declaration.
+TEST_F(SandboxedLibraryEmitterTest,
+       AcceptsTypedefOnlyHeaderDeclarationsOfAnnotatedFunctions) {
+  // Runs the translation units in order and parses all files.
+  auto run_tus = [&](std::vector<std::pair<std::string, std::string>> tus)
+      -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    for (const auto& [file, code] : tus) {
+      options.in_files.insert(file);
+    }
+    SandboxedLibraryEmitter emitter;
+    for (const auto& [file, code] : tus) {
+      set_input_file(file);
+      ABSL_RETURN_IF_ERROR(RunFrontendAction(
+          code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    }
+    return emitter.PostParseAllFiles();
+  };
+  AddCode("shared_lib.h",
+          "typedef void (*shared_cb_t)(int* p);\n"
+          "extern \"C\" void shared_f(int* ctx, shared_cb_t cb);\n");
+  constexpr absl::string_view kAnnotated = R"cc(
+#include "shared_lib.h"
+    typedef void (*shared_cb_t)(int* p [[clang::annotate(
+        "sandbox", "in_ptr")]] [[clang::annotate("sandbox", "elem_sized_by",
+                                                 "1")]]);
+    extern "C" void shared_f(int* ctx [[clang::annotate("sandbox", "in_ptr")]],
+                             shared_cb_t cb);
+  )cc";
+  EXPECT_THAT(run_tus({{"shared_ann.cc", std::string(kAnnotated)},
+                       {"shared_lib.cc", "#include \"shared_lib.h\"\n"}}),
+              IsOk());
+  EXPECT_THAT(run_tus({{"shared_one_tu.cc", std::string(kAnnotated)}}), IsOk());
+
+  // The library header declares an inline callback whose parameter names a
+  // library pointer typedef. The annotation file annotates the typedef with a
+  // redeclaration and adds a bound to the callback parameter.
+  constexpr absl::string_view kRowsAnnotated = R"cc(
+    typedef int* row_t [[clang::annotate("sandbox", "in_ptr")]];
+    extern "C" void rows_f(void (*cb)(
+        const row_t* rows [[clang::annotate("sandbox", "elem_sized_by", "2")]],
+        int n));
+  )cc";
+  ASSERT_THAT(run_tus({{"rows_ann.cc", std::string(kRowsAnnotated)}}), IsOk());
+  EXPECT_THAT(
+      run_tus({{"rows_one_tu.cc",
+                absl::StrCat("typedef int* row_t;\n"
+                             "extern \"C\" void rows_f(void (*cb)(const row_t* "
+                             "rows, int n));\n",
+                             kRowsAnnotated)}}),
+      IsOk());
+}
+
+// A thunk declaration (here, a `static` forward declaration) can precede its
+// target.
+TEST_F(SandboxedLibraryEmitterTest, AcceptsThunkDeclaredBeforeItsTarget) {
+  GeneratorOptions options;
+  options.name = "MyLib";
+  options.sandboxed_library_gen = true;
+  SandboxedLibraryEmitter emitter;
+  ASSERT_THAT(RunFrontendAction(
+                  R"cc(
+                    static int early_helper(int x);
+                    extern "C" int early_target(int x);
+                    [[clang::annotate("sandbox", "host_thunk", "early_target")]]
+                    static int early_helper(int x) {
+                      return early_target(x) + 3;
+                    }
+                  )cc",
+                  std::make_unique<GeneratorAction>(&emitter, &options)),
+              IsOk());
+  ASSERT_THAT(emitter.PostParseAllFiles(), IsOk());
+  absl::StatusOr<std::string> host_src = emitter.EmitHostSrc(options);
+  ASSERT_THAT(host_src, IsOk());
+  EXPECT_THAT(*host_src, HasSubstr("early_target(x) + 3"));
+}
+
+// A thunk annotation on a later redeclaration applies to the function, and
+// conflicting thunk targets across redeclarations are rejected.
+TEST_F(SandboxedLibraryEmitterTest,
+       AppliesThunkAnnotationOfLaterRedeclaration) {
+  // Runs `code` under `limit_scan_depth` and returns the host source.
+  auto run = [&](absl::string_view file,
+                 absl::string_view code) -> absl::StatusOr<std::string> {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    options.limit_scan_depth = true;
+    options.in_files = {std::string(file)};
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    ABSL_RETURN_IF_ERROR(emitter.PostParseAllFiles());
+    return emitter.EmitHostSrc(options);
+  };
+
+  absl::StatusOr<std::string> host_src = run("late_thunk_tu.cc", R"cc(
+    extern "C" int lt_target(int x);
+    extern "C" int lt_helper(int x);
+    extern "C" [[clang::annotate("sandbox", "host_thunk", "lt_target")]]
+    int lt_helper(int x) {
+      return lt_target(x) + 7;
+    }
+  )cc");
+  ASSERT_THAT(host_src, IsOk());
+  EXPECT_THAT(*host_src, HasSubstr("lt_target(x) + 7"));
+
+  EXPECT_THAT(run("late_thunk_conflict_tu.cc", R"cc(
+                extern "C" int ltc_a(int x);
+                extern "C" int ltc_b(int x);
+                extern "C" [[clang::annotate("sandbox", "host_thunk", "ltc_a")]]
+                int ltc_helper(int x);
+                extern "C" [[clang::annotate("sandbox", "host_thunk", "ltc_b")]]
+                int ltc_helper(int x) {
+                  return ltc_b(x);
+                }
+              )cc"),
+              Not(IsOk()));
+}
+
+// A redeclaration of a sandboxee thunk that only inherits its annotations (an
+// out-of-line definition or a later redeclaration) can use other parameter
+// names.
+TEST_F(SandboxedLibraryEmitterTest,
+       AcceptsThunkRedeclarationsWithOtherParameterNames) {
+  // Runs `code` as a standalone single-TU library.
+  auto run_standalone = [&](absl::string_view file,
+                            absl::string_view code) -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    return emitter.PostParseAllFiles();
+  };
+  EXPECT_THAT(
+      run_standalone("sb_fwd_then_def.cc", R"cc(
+        extern "C" int sbr_fn(int* p
+                              [[clang::annotate("sandbox", "inout_ptr")]]);
+        [[clang::annotate("sandbox", "sandboxee_thunk", "sbr_fn")]]
+        int sbr_fn_sb(int* p [[clang::annotate("sandbox", "inout_ptr")]]);
+        int sbr_fn_sb(int* ptr) { return sbr_fn(ptr); }
+      )cc"),
+      IsOk());
+  EXPECT_THAT(
+      run_standalone("sb_def_then_redecl.cc", R"cc(
+        extern "C" int sbd_fn(int* p
+                              [[clang::annotate("sandbox", "inout_ptr")]]);
+        [[clang::annotate("sandbox", "sandboxee_thunk", "sbd_fn")]]
+        int sbd_fn_sb(int* p [[clang::annotate("sandbox", "inout_ptr")]]) {
+          return sbd_fn(p);
+        }
+        int sbd_fn_sb(int* ptr);
+      )cc"),
+      IsOk());
+}
+
+// A thunk must be annotated in one place, and it needs its definition in each
+// translation unit that declares it.
+TEST_F(SandboxedLibraryEmitterTest, RejectsSplitOrUndefinedThunks) {
+  // Runs `code` as a standalone single-TU library.
+  auto run_standalone = [&](absl::string_view file,
+                            absl::string_view code) -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    return emitter.PostParseAllFiles();
+  };
+  // The definition repeats only the thunk annotation. Clang does not merge the
+  // parameter annotations into a declaration with own sandbox attributes, so
+  // the thunk is annotated in two places.
+  EXPECT_THAT(
+      run_standalone("sb_split.cc", R"cc(
+        extern "C" int sbs_fn(int* p
+                              [[clang::annotate("sandbox", "inout_ptr")]]);
+        [[clang::annotate("sandbox", "sandboxee_thunk", "sbs_fn")]]
+        int sbs_fn_sb(int* p [[clang::annotate("sandbox", "inout_ptr")]]);
+        [[clang::annotate("sandbox", "sandboxee_thunk", "sbs_fn")]]
+        int sbs_fn_sb(int* p) {
+          return sbs_fn(p);
+        }
+      )cc"),
+      Not(IsOk()));
+  // A thunk declaration without a definition has no body to emit.
+  EXPECT_THAT(
+      run_standalone("sb_undefined.cc", R"cc(
+        extern "C" int sbu_fn(int* p
+                              [[clang::annotate("sandbox", "inout_ptr")]]);
+        [[clang::annotate("sandbox", "sandboxee_thunk", "sbu_fn")]]
+        int sbu_fn_sb(int* p [[clang::annotate("sandbox", "inout_ptr")]]);
+      )cc"),
+      Not(IsOk()));
+  EXPECT_THAT(run_standalone("host_undefined.cc", R"cc(
+                extern "C" int hu_fn(int x);
+                [[clang::annotate("sandbox", "host_thunk", "hu_fn")]]
+                int hu_fn_host(int x);
+              )cc"),
+              Not(IsOk()));
+}
+
+// All sandbox annotations must be in the first input file. A later input file
+// (for example a library header that `scan_library_headers` adds) must not
+// carry any, also not the same annotations again.
+TEST_F(SandboxedLibraryEmitterTest, RejectsAnnotationsInLaterInputFiles) {
+  // Runs the translation units in order and parses all files.
+  auto run_tus = [&](std::vector<std::pair<std::string, std::string>> tus)
+      -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    for (const auto& [file, code] : tus) {
+      options.in_files.insert(file);
+    }
+    SandboxedLibraryEmitter emitter;
+    for (const auto& [file, code] : tus) {
+      set_input_file(file);
+      ABSL_RETURN_IF_ERROR(RunFrontendAction(
+          code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    }
+    return emitter.PostParseAllFiles();
+  };
+  constexpr absl::string_view kFillBuf = R"cc(
+    extern "C" void fill_buf(int* out [[clang::annotate("sandbox", "out_ptr")]]
+                             [[clang::annotate("sandbox", "elem_sized_by",
+                                               "n")]],
+                             int n);
+  )cc";
+  constexpr absl::string_view kNumCb = R"cc(
+    typedef void (*num_cb_t
+                  [[clang::annotate("sandbox", "callback_idempotent")]])(int v);
+    extern "C" void reg_num(num_cb_t cb);
+  )cc";
+  constexpr absl::string_view kPacket = R"cc(
+    struct Packet {
+      char* data;
+      int len;
+    };
+    inline void sandbox_annotation_1() {
+      struct Packet {
+        char* data [[clang::annotate("sandbox", "byte_sized_by", "len")]];
+        int len;
+      };
+    }
+  )cc";
+  constexpr absl::string_view kHostCode = R"cc(
+    [[clang::annotate("sandbox", "host_code")]]
+    static constexpr char host_code[] = "// host";
+  )cc";
+  const std::vector<std::pair<std::string, absl::string_view>> cases = {
+      {"fill_buf", kFillBuf},
+      {"num_cb", kNumCb},
+      {"packet", kPacket},
+      {"host_code", kHostCode},
+  };
+  for (const auto& [name, code] : cases) {
+    SCOPED_TRACE(name);
+    ASSERT_THAT(run_tus({{absl::StrCat(name, "_alone.cc"), std::string(code)}}),
+                IsOk());
+    EXPECT_THAT(run_tus({{absl::StrCat(name, "_first.cc"),
+                          "extern \"C\" void unrelated(int x);\n"},
+                         {absl::StrCat(name, "_later.cc"), std::string(code)}}),
+                Not(IsOk()));
+    EXPECT_THAT(
+        run_tus({{absl::StrCat(name, "_again1.cc"), std::string(code)},
+                 {absl::StrCat(name, "_again2.cc"), std::string(code)}}),
+        Not(IsOk()));
+  }
+}
+
+// Headers must not carry sandbox annotations either, also when the generator
+// does not visit their declarations (`--sapi_limit_scan_depth`).
+TEST_F(SandboxedLibraryEmitterTest, RejectsAnnotationsInHeaders) {
+  // Runs `code` as the only input file under `limit_scan_depth`.
+  auto run = [&](absl::string_view file,
+                 absl::string_view code) -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    options.limit_scan_depth = true;
+    options.in_files = {std::string(file)};
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    return emitter.PostParseAllFiles();
+  };
+  // A function annotation that the redeclaration in the input file inherits.
+  constexpr absl::string_view kAnnotatedFill =
+      "extern \"C\" void hdr_fill(int* out [[clang::annotate(\"sandbox\", "
+      "\"out_ptr\")]] [[clang::annotate(\"sandbox\", \"elem_sized_by\", "
+      "\"n\")]], int n);\n";
+  ASSERT_THAT(run("hdr_fill_alone.cc", kAnnotatedFill), IsOk());
+  AddCode("hdr_fill.h", kAnnotatedFill);
+  EXPECT_THAT(run("hdr_fill_tu.cc",
+                  "#include \"hdr_fill.h\"\n"
+                  "extern \"C\" void hdr_fill(int* out, int n);\n"),
+              Not(IsOk()));
+  // `SANDBOX_UNSUPPORTED` in a header.
+  AddCode("hdr_unsup.h",
+          "extern \"C\" [[clang::annotate(\"sandbox\", \"unsupported\", "
+          "\"reason\")]] int hdr_unsup(int x);\n");
+  EXPECT_THAT(run("hdr_unsup_tu.cc",
+                  "#include \"hdr_unsup.h\"\n"
+                  "extern \"C\" int hdr_unsup(int x);\n"),
+              Not(IsOk()));
+  // Annotated callback and pointee typedefs in a header.
+  AddCode("hdr_cb.h",
+          "typedef void (*hdr_cb_t [[clang::annotate(\"sandbox\", "
+          "\"callback_idempotent\")]])(int v);\n");
+  EXPECT_THAT(run("hdr_cb_tu.cc",
+                  "#include \"hdr_cb.h\"\n"
+                  "extern \"C\" void hdr_reg(hdr_cb_t cb);\n"),
+              Not(IsOk()));
+  AddCode("hdr_pt.h",
+          "typedef int* hdr_pt_t [[clang::annotate(\"sandbox\", "
+          "\"in_ptr\")]];\n");
+  EXPECT_THAT(run("hdr_pt_tu.cc",
+                  "#include \"hdr_pt.h\"\n"
+                  "extern \"C\" void hdr_take(hdr_pt_t* pp [[clang::annotate("
+                  "\"sandbox\", \"in_ptr\")]]);\n"),
+              Not(IsOk()));
+  // A field of a header struct, which the generator does not read.
+  constexpr absl::string_view kAnnotatedField =
+      "struct HdrPacket { char* data [[clang::annotate(\"sandbox\", "
+      "\"null_terminated\")]]; };\n";
+  ASSERT_THAT(run("hdr_field_alone.cc", kAnnotatedField), IsOk());
+  AddCode("hdr_field.h", kAnnotatedField);
+  EXPECT_THAT(run("hdr_field_tu.cc", "#include \"hdr_field.h\"\n"),
+              Not(IsOk()));
+  // A struct annotation without sandbox attributes: its only field names a
+  // callback typedef.
+  constexpr absl::string_view kCallbackHolder =
+      "typedef void (*holder_cb_t)(int v);\n"
+      "struct Holder { holder_cb_t cb; };\n"
+      "inline void sandbox_annotation_1() {\n"
+      "  struct Holder { holder_cb_t cb; };\n"
+      "}\n";
+  ASSERT_THAT(run("holder_alone.cc", kCallbackHolder), IsOk());
+  AddCode("holder.h", kCallbackHolder);
+  EXPECT_THAT(run("holder_tu.cc", "#include \"holder.h\"\n"), Not(IsOk()));
+  // Attributes that a header supplies to a declaration in the input file.
+  AddCode("fill_attrs.h",
+          "[[clang::annotate(\"sandbox\", \"out_ptr\")]] "
+          "[[clang::annotate(\"sandbox\", \"elem_sized_by\", \"n\")]]\n");
+  EXPECT_THAT(run("attr_fill_tu.cc",
+                  "extern \"C\" void attr_fill(int* out\n"
+                  "#include \"fill_attrs.h\"\n"
+                  ", int n);\n"),
+              Not(IsOk()));
+
+  // Header redeclarations after the annotated declarations only inherit the
+  // annotations.
+  AddCode("hdr_redecl.h",
+          "typedef void (*redecl_cb_t)(int v);\n"
+          "extern \"C\" void redecl_fill(int* out, int n, redecl_cb_t cb);\n");
+  EXPECT_THAT(run("hdr_redecl_tu.cc", R"cc(
+                typedef void (*redecl_cb_t [[clang::annotate(
+                    "sandbox", "callback_idempotent")]])(int v);
+                extern "C" void redecl_fill(
+                    int* out [[clang::annotate("sandbox", "out_ptr")]]
+                    [[clang::annotate("sandbox", "elem_sized_by", "n")]],
+                    int n, redecl_cb_t cb);
+#include "hdr_redecl.h"
+              )cc"),
+              IsOk());
+}
+
+// A later input file can declare the functions of the first one again without
+// annotations, and add unannotated functions that name typedefs that the first
+// one annotates. Conflicting signatures of one symbol are still rejected.
+TEST_F(SandboxedLibraryEmitterTest,
+       AcceptsUnannotatedDeclarationsInLaterInputFiles) {
+  // Runs the translation units in order and parses all files.
+  auto run_tus = [&](std::vector<std::pair<std::string, std::string>> tus)
+      -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    for (const auto& [file, code] : tus) {
+      options.in_files.insert(file);
+    }
+    SandboxedLibraryEmitter emitter;
+    for (const auto& [file, code] : tus) {
+      set_input_file(file);
+      ABSL_RETURN_IF_ERROR(RunFrontendAction(
+          code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    }
+    return emitter.PostParseAllFiles();
+  };
+  EXPECT_THAT(
+      run_tus(
+          {{"later_first.cc", R"cc(
+              typedef void (*sum_cb_t
+                            [[clang::annotate("sandbox",
+                                              "callback_idempotent")]])(int v);
+              extern "C" void reg_sum(sum_cb_t cb);
+              extern "C"
+                  [[clang::annotate("sandbox", "unsupported", "not supported")]]
+                  int compute_val(int x);
+              extern "C" int c_target(int x);
+              [[clang::annotate("sandbox", "sandboxee_thunk", "c_target")]]
+              int cpp_thunk(int x) {
+                return c_target(x);
+              }
+            )cc"},
+           {"later_lib.cc", R"cc(
+              typedef void (*sum_cb_t)(int v);
+              extern "C" void reg_sum(sum_cb_t cb);
+              extern "C" void reg_other_sum(sum_cb_t cb);
+              extern "C" int compute_val(int x);
+              int cpp_thunk(int x);
+            )cc"}}),
+      IsOk());
+  EXPECT_THAT(run_tus({{"overloads.cc",
+                        "int cpp_overload(int x);\n"
+                        "int cpp_overload(int x, int y);\n"}}),
+              IsOk());
+  EXPECT_THAT(
+      run_tus({{"c_sig_tu1.cc", "extern \"C\" int c_api_fn(int x);\n"},
+               {"c_sig_tu2.cc", "extern \"C\" int c_api_fn(double x);\n"}}),
+      Not(IsOk()));
+}
+
+// A later input file can name typedefs that the first one annotates. They count
+// as annotated there too. So all declarations of a function, also in different
+// input files, must name the same annotated typedef at each position. A
+// declaration in a later input file can name no annotated typedef at a
+// position.
+TEST_F(SandboxedLibraryEmitterTest,
+       ComparesTypedefsThatTheFirstInputFileAnnotates) {
+  // Runs the translation units in order and parses all files.
+  auto run_tus = [&](std::vector<std::pair<std::string, std::string>> tus)
+      -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    for (const auto& [file, code] : tus) {
+      options.in_files.insert(file);
+    }
+    SandboxedLibraryEmitter emitter;
+    for (const auto& [file, code] : tus) {
+      set_input_file(file);
+      ABSL_RETURN_IF_ERROR(RunFrontendAction(
+          code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    }
+    return emitter.PostParseAllFiles();
+  };
+  AddCode("cb_types.h",
+          "typedef void (*cb_a_t)(int v);\n"
+          "typedef void (*cb_b_t)(int v);\n"
+          "typedef void (*cb_plain_t)(int v);\n");
+  constexpr absl::string_view kAnnotations = R"cc(
+#include "cb_types.h"
+    typedef void (*cb_a_t
+                  [[clang::annotate("sandbox", "callback_idempotent")]])(int v);
+    typedef void (*cb_b_t
+                  [[clang::annotate("sandbox", "callback_idempotent")]])(int v);
+  )cc";
+  EXPECT_THAT(run_tus({{"typedefs_same_ann.cc", std::string(kAnnotations)},
+                       {"typedefs_same.cc",
+                        "#include \"cb_types.h\"\n"
+                        "extern \"C\" void run_a(cb_a_t cb);\n"
+                        "extern \"C\" void run_a(cb_a_t cb);\n"
+                        "extern \"C\" void run_b(cb_b_t cb);\n"}}),
+              IsOk());
+  EXPECT_THAT(run_tus({{"typedefs_mixed_ann.cc", std::string(kAnnotations)},
+                       {"typedefs_mixed.cc",
+                        "#include \"cb_types.h\"\n"
+                        "extern \"C\" void run_a(cb_a_t cb);\n"
+                        "extern \"C\" void run_a(cb_b_t cb);\n"}}),
+              Not(IsOk()));
+
+  constexpr absl::string_view kRunA = "extern \"C\" void run_a(cb_a_t cb);\n";
+  constexpr absl::string_view kRunB = "extern \"C\" void run_b(cb_b_t cb);\n";
+  constexpr absl::string_view kRunAWithB =
+      "extern \"C\" void run_a(cb_b_t cb);\n";
+  constexpr absl::string_view kRunAPlain =
+      "extern \"C\" void run_a(cb_plain_t cb);\n";
+  // Returns a later input file with the declarations `decls`.
+  auto later = [](absl::string_view decls) {
+    return absl::StrCat("#include \"cb_types.h\"\n", decls);
+  };
+  EXPECT_THAT(
+      run_tus({{"tus_same_ann.cc", absl::StrCat(kAnnotations, kRunA, kRunB)},
+               {"tus_same_a.cc", later(kRunA)},
+               {"tus_same_plain.cc", later(kRunAPlain)}}),
+      IsOk());
+  // Two later input files disagree.
+  EXPECT_THAT(
+      run_tus({{"tus_two_ann.cc", std::string(kAnnotations)},
+               {"tus_two_a.cc", later(kRunA)},
+               {"tus_two_b.cc", later(absl::StrCat(kRunAWithB, kRunB))}}),
+      Not(IsOk()));
+  // A later input file disagrees with the annotation file.
+  EXPECT_THAT(
+      run_tus({{"tus_ann_ann.cc", absl::StrCat(kAnnotations, kRunA, kRunB)},
+               {"tus_ann_b.cc", later(kRunAWithB)}}),
+      Not(IsOk()));
+  // A later input file names an annotated typedef where the annotation file
+  // names none.
+  EXPECT_THAT(run_tus({{"tus_plain_ann.cc",
+                        absl::StrCat(kAnnotations, kRunAPlain, kRunB)},
+                       {"tus_plain_a.cc", later(kRunA)}}),
+              Not(IsOk()));
+}
+
+// The annotated declaration of a callback parameter is used as written, also if
+// an earlier library header declaration names an unannotated callback typedef
+// for the parameter.
+TEST_F(SandboxedLibraryEmitterTest,
+       KeepsOwnAttributesOfInlineCallbackParameter) {
+  AddCode("cb_lib.h",
+          "typedef void (*cb_t)(int v);\n"
+          "extern \"C\" void register_cb(cb_t cb);\n");
+  // Returns the host source for `code` as the only input file.
+  auto host_src = [&](absl::string_view file,
+                      absl::string_view code) -> absl::StatusOr<std::string> {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    options.limit_scan_depth = true;
+    options.in_files = {std::string(file)};
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    ABSL_RETURN_IF_ERROR(emitter.PostParseAllFiles());
+    return emitter.EmitHostSrc(options);
+  };
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const std::string plain,
+      host_src("plain_cb.cc",
+               "#include \"cb_lib.h\"\n"
+               "extern \"C\" void register_cb(void (*cb)(int v));\n"));
+  EXPECT_THAT(plain, HasSubstr("sapi_register_callback_cb_t"));
+  SAPI_ASSERT_OK_AND_ASSIGN(const std::string annotated, host_src("own_cb.cc",
+                                                                  R"cc(
+#include "cb_lib.h"
+                                                                    extern "C" void register_cb(
+            void (*cb [[clang::annotate("sandbox", "callback_idempotent")]])(int v));
+                                                                  )cc"));
+  EXPECT_THAT(annotated, Not(HasSubstr("sapi_register_callback_cb_t")));
+}
+
+// Checks in the annotation file itself: one `SANDBOX_ANNOTATE_STRUCT` per
+// record, host code as an ordinary string literal, and unique `extern "C"`
+// names for sandboxee thunks. A struct annotation can follow functions that
+// use the record.
+TEST_F(SandboxedLibraryEmitterTest,
+       ChecksStructAnnotationsHostCodeAndThunkSymbols) {
+  // Runs `code` as a standalone single-TU library.
+  auto run_standalone = [&](absl::string_view file,
+                            absl::string_view code) -> absl::Status {
+    GeneratorOptions options;
+    options.name = "MyLib";
+    options.sandboxed_library_gen = true;
+    SandboxedLibraryEmitter emitter;
+    set_input_file(file);
+    ABSL_RETURN_IF_ERROR(RunFrontendAction(
+        code, std::make_unique<GeneratorAction>(&emitter, &options)));
+    return emitter.PostParseAllFiles();
+  };
+  constexpr absl::string_view kPacket = R"cc(
+    struct Packet {
+      char* data;
+      int len;
+    };
+    inline void sandbox_annotation_1() {
+      struct Packet {
+        char* data [[clang::annotate("sandbox", "byte_sized_by", "len")]];
+        int len;
+      };
+    }
+  )cc";
+  ASSERT_THAT(run_standalone("packet_once.cc", kPacket), IsOk());
+  EXPECT_THAT(run_standalone("packet_twice.cc", absl::StrCat(kPacket, R"cc(
+                               inline void sandbox_annotation_2() {
+                                 struct Packet {
+                                   char* data [[clang::annotate("sandbox", "byte_sized_by", "len")]];
+                                   int len;
+                                 };
+                               }
+                             )cc")),
+              Not(IsOk()));
+
+  EXPECT_THAT(run_standalone("wide_host_code.cc", R"cc(
+                [[clang::annotate("sandbox", "host_code")]]
+                static constexpr wchar_t kWideHostCode[] = L"int wide_x = 0;";
+              )cc"),
+              Not(IsOk()));
+
+  constexpr absl::string_view kCppThunk = R"cc(
+    extern "C" int c_target(int x);
+    [[clang::annotate("sandbox", "sandboxee_thunk", "c_target")]]
+    int cpp_thunk(int x) {
+      return c_target(x);
+    }
+  )cc";
+  ASSERT_THAT(run_standalone("cpp_thunk_once.cc", kCppThunk), IsOk());
+  EXPECT_THAT(
+      run_standalone(
+          "cpp_thunk_overload.cc", absl::StrCat(kCppThunk, R"cc(
+            extern "C" int c_target2(double x);
+            [[clang::annotate("sandbox", "sandboxee_thunk", "c_target2")]]
+            int cpp_thunk(double x) {
+              return c_target2(x);
+            }
+          )cc")),
+      Not(IsOk()));
+
+  EXPECT_THAT(run_standalone("opaque_before_struct_ann.cc", R"cc(
+                struct Packet {
+                  char* data;
+                  int len;
+                };
+                struct Context {
+                  Packet* pkt;
+                  void* internal;
+                };
+                struct Outer {
+                  int tag;
+                  Packet* unsynced_pkt;
+                };
+                extern "C" [[clang::annotate("sandbox", "sandbox_opaque_ptr")]]
+                Context* create_ctx(void);
+                extern "C" void touch_outer(
+                    Outer* o [[clang::annotate("sandbox", "inout_ptr")]]
+                    [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+                inline void sandbox_annotation_1() {
+                  struct Packet {
+                    char* data [[clang::annotate("sandbox", "byte_sized_by", "len")]];
+                    int len;
+                  };
+                }
+                inline void sandbox_annotation_2() {
+                  struct Context {
+                    void* internal [[clang::annotate("sandbox",
+                                                     "sandbox_"
+                                                     "opaque_ptr")]];
+                  };
+                }
+              )cc"),
+              IsOk());
 }
 
 }  // namespace

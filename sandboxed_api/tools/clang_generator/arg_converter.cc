@@ -3068,17 +3068,20 @@ int ReturnCallbackTypedefRank(clang::QualType type,
 //   0: plain type or unannotated non-callback typedef (e.g. `raw_str*`).
 //   1: unannotated callback typedef (still preferred over a raw function
 //      pointer for reverse-callback thunk pool naming when unannotated).
-//   2: explicit sandbox annotations (annotated callback typedef, annotated
-//      pointee typedef, or inline callback parameter annotations).
+//   2: explicit sandbox annotations (sandbox attributes on the parameter,
+//      annotated callback typedef, annotated pointee typedef, or inline
+//      callback parameter annotations).
 //
-// Outer `ParmVarDecl` attributes are intentionally not checked here: Clang Sema
-// merges outer parameter `AnnotateAttr`s onto the first `FunctionDecl`, so
-// scoring outer attributes would skip upgrading `param` to a redeclaration's
-// `FunctionProtoTypeLoc` or typedef sugar.
+// A parameter with sandbox attributes is never replaced. An earlier
+// declaration, for example a library header declaration that names an
+// unannotated callback typedef, does not inherit them.
 int ParamRedeclRank(const clang::ParmVarDecl* param,
                     const ConversionContext& conv_ctx) {
   if (param == nullptr) {
     return 0;
+  }
+  if (HasSandboxAttr(param)) {
+    return 2;
   }
   if (HasAnnotatedPointeeTypedef(param->getType(), conv_ctx)) {
     return 2;

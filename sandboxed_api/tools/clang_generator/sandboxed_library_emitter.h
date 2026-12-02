@@ -18,6 +18,7 @@
 #include <string>
 #include <utility>
 
+#include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -51,6 +52,24 @@ class SandboxedLibraryEmitter : public EmitterBase {
   absl::Status AddFunction(clang::FunctionDecl* decl) override;
   absl::Status AddTypedef(clang::TypedefNameDecl* decl) override;
   absl::Status AddVar(clang::VarDecl* decl) override;
+  void EndTranslationUnit() override {
+    tu_processed_func_decls_.clear();
+    in_first_input_file_ = false;
+  }
+
+  // All sandbox annotations of a library must be in the first input file, so
+  // that the generator sees each of them once and before it processes the
+  // functions that use them.
+  absl::Status CheckInFirstInputFile(
+      const clang::Decl& annotated_decl) const override;
+
+  // The generator builds the IR of a function from its declarations in the
+  // first translation unit that processes it. Its declarations in later
+  // translation units must name the same annotated typedef at each position,
+  // or none. `used_funcs_` cannot detect a difference, because the canonical
+  // function type does not include typedef names.
+  absl::Status CheckAnnotatedTypedefsAcrossTUs(const clang::FunctionDecl& decl,
+                                               const std::string& linkage_name);
 
   // `SANDBOX_ANNOTATE_*` macros place an annotation-only shadow declaration
   // inside an inline `sandbox_annotation_<line>()` function body so that it
@@ -58,24 +77,30 @@ class SandboxedLibraryEmitter : public EmitterBase {
   // dispatches on the inner declaration kind.
   absl::Status ParseAnnotationWrapperFunc(const clang::FunctionDecl& decl);
 
-  absl::Status ParseRecordAnnotations(const clang::RecordDecl& decl) {
-    ABSL_ASSIGN_OR_RETURN(auto record_annotations,
-                          sapi::ParseRecordAnnotations(decl));
-    for (const auto& member : record_annotations.member_annotations) {
-      if (member.callback_typedef.has_value()) {
-        referenced_callback_typedefs_.insert(*member.callback_typedef);
-        used_callback_typedefs_.insert(*member.callback_typedef);
-      }
-    }
-    std::string name = record_annotations.name;
-    library_ir_.record_annotations[name] = std::move(record_annotations);
-    return absl::OkStatus();
-  }
+  absl::Status ParseRecordAnnotations(const clang::RecordDecl& decl);
   absl::Status ParseCallbackTypedef(const clang::TypedefNameDecl& decl);
   absl::Status ParsePointeeContract(const clang::TypedefNameDecl& decl);
 
   absl::flat_hash_set<std::string> includes_;
-  absl::flat_hash_set<std::pair<std::string, std::string>> used_funcs_;
+  // True while the generator processes the first input file.
+  bool in_first_input_file_ = true;
+  // Function declarations already processed in the active translation unit;
+  // cleared at the end of each translation unit in `EndTranslationUnit()`.
+  absl::flat_hash_set<const clang::FunctionDecl*> tu_processed_func_decls_;
+  // Maps the linkage name of each processed function (mangled for C++, plain
+  // for `extern "C"` functions) to its canonical type.
+  absl::flat_hash_map<std::string, std::string> used_funcs_;
+  // Maps the linkage name of each processed function to the annotated
+  // typedefs that its declarations in the first translation unit that
+  // processes it name, keyed by position. See `AnnotatedTypedefsByPosition`.
+  absl::flat_hash_map<std::string,
+                      absl::flat_hash_map<std::string, std::string>>
+      annotated_typedefs_by_func_;
+  // Maps each emitted `ir::Function::name` in `library_ir_.functions` to the
+  // linkage symbol that owns it, catching `extern "C"` symbol collisions when
+  // non-`extern "C"` C++ `SANDBOX_SANDBOXEE_THUNK` functions are lowered to
+  // their unmangled names.
+  absl::flat_hash_map<std::string, std::string> emitted_ir_func_linkages_;
   // Names of callback typedefs referenced by at least one declaration (even if
   // unsupported), used to detect and report unused callback typedefs in the
   // annotation file.

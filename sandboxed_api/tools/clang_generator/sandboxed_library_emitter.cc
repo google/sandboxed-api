@@ -30,8 +30,10 @@
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "clang/AST/ASTContext.h"
+#include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/Expr.h"
+#include "clang/AST/Mangle.h"
 #include "clang/AST/Stmt.h"
 #include "clang/AST/Type.h"
 #include "clang/AST/TypeLoc.h"
@@ -43,10 +45,343 @@
 #include "sandboxed_api/tools/clang_generator/arg_converter.h"
 #include "sandboxed_api/tools/clang_generator/ast_utils.h"
 #include "sandboxed_api/tools/clang_generator/codegen.h"
+#include "sandboxed_api/tools/clang_generator/diagnostics.h"
 #include "sandboxed_api/tools/clang_generator/generator.h"
 #include "sandboxed_api/tools/clang_generator/ir.h"
 
 namespace sapi {
+namespace {
+
+bool DeclCarriesDirectSandboxAttr(const clang::Decl& decl) {
+  for (const clang::Attr* attr : decl.attrs()) {
+    const auto* ann_attr = llvm::dyn_cast<clang::AnnotateAttr>(attr);
+    if (ann_attr != nullptr && !ann_attr->isInherited() &&
+        ann_attr->getAnnotation() == "sandbox") {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool TypedefHasSandboxAnnotationsInTU(const clang::TypedefNameDecl& td) {
+  for (const clang::TypedefNameDecl* redecl : td.redecls()) {
+    if (HasSandboxAnnotations(*redecl)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true if `td` is annotated in the active translation unit, or an
+// earlier one registered it with annotations, like `ConvertFunctionToIR` does.
+// A typedef that the first input file annotates has no annotations in the AST
+// of a later input file.
+bool IsAnnotatedTypedef(const clang::TypedefNameDecl& td,
+                        const ir::Library& library) {
+  if (TypedefHasSandboxAnnotationsInTU(td)) {
+    return true;
+  }
+  const std::string name = td.getNameAsString();
+  if (library.pointee_contracts.contains(name)) {
+    return true;
+  }
+  auto it = library.callback_typedefs.find(name);
+  return it != library.callback_typedefs.end() && it->second.has_annotations;
+}
+
+bool SingleDeclHasDirectSandboxAnnotations(const clang::FunctionDecl& decl) {
+  if (DeclCarriesDirectSandboxAttr(decl)) {
+    return true;
+  }
+  if (const clang::TypedefNameDecl* ret_td =
+          FindCallbackTypedef(decl.getReturnType());
+      ret_td != nullptr && TypedefHasSandboxAnnotationsInTU(*ret_td)) {
+    return true;
+  }
+  for (const clang::ParmVarDecl* param : decl.parameters()) {
+    if (DeclCarriesDirectSandboxAttr(*param)) {
+      return true;
+    }
+    if (const clang::TypedefNameDecl* pt_td =
+            FindPointeeTypedef(param->getType());
+        pt_td != nullptr && TypedefHasSandboxAnnotationsInTU(*pt_td)) {
+      return true;
+    }
+    if (const clang::TypedefNameDecl* cb_td =
+            FindCallbackTypedef(param->getType());
+        cb_td != nullptr && TypedefHasSandboxAnnotationsInTU(*cb_td)) {
+      return true;
+    }
+    if (std::optional<clang::FunctionProtoTypeLoc> ftl =
+            ast::GetFunctionProtoTypeLoc(param->getTypeSourceInfo());
+        ftl.has_value()) {
+      for (unsigned i = 0; i < ftl->getNumParams(); ++i) {
+        const clang::ParmVarDecl* cb_p = ftl->getParam(i);
+        if (cb_p == nullptr) {
+          continue;
+        }
+        if (DeclCarriesDirectSandboxAttr(*cb_p)) {
+          return true;
+        }
+        if (const clang::TypedefNameDecl* pt_td =
+                FindPointeeTypedef(cb_p->getType());
+            pt_td != nullptr && TypedefHasSandboxAnnotationsInTU(*pt_td)) {
+          return true;
+        }
+        if (const clang::TypedefNameDecl* cb_td =
+                FindCallbackTypedef(cb_p->getType());
+            cb_td != nullptr && TypedefHasSandboxAnnotationsInTU(*cb_td)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+// Returns the redeclarations of `decl` (starting with `decl` itself) that carry
+// direct sandbox annotations and that the active translation unit has not
+// processed yet, for example a header declaration that
+// `--sapi_limit_scan_depth` skips or a forward-declared thunk.
+std::vector<const clang::FunctionDecl*> FindUnprocessedAnnotatedRedecls(
+    const clang::FunctionDecl& decl,
+    const absl::flat_hash_set<const clang::FunctionDecl*>& processed_decls) {
+  std::vector<const clang::FunctionDecl*> annotated_redecls;
+  for (const clang::FunctionDecl* redecl : decl.redecls()) {
+    if (!processed_decls.contains(redecl) &&
+        SingleDeclHasDirectSandboxAnnotations(*redecl)) {
+      annotated_redecls.push_back(redecl);
+    }
+  }
+  return annotated_redecls;
+}
+
+// Returns true if the type of `param` is an inline callback prototype (not a
+// callback typedef) with a parameter that carries a non-inherited sandbox
+// attribute.
+bool InlineCallbackCarriesSandboxAttrs(const clang::ParmVarDecl& param) {
+  // `GetFunctionProtoTypeLoc` follows a callback typedef to its most recent
+  // (possibly annotated) declaration, so skip typedefs.
+  if (FindCallbackTypedef(param.getType()) != nullptr) {
+    return false;
+  }
+  std::optional<clang::FunctionProtoTypeLoc> ftl =
+      ast::GetFunctionProtoTypeLoc(param.getTypeSourceInfo());
+  if (!ftl.has_value()) {
+    return false;
+  }
+  for (unsigned i = 0; i < ftl->getNumParams(); ++i) {
+    const clang::ParmVarDecl* cb_p = ftl->getParam(i);
+    if (cb_p != nullptr && DeclCarriesDirectSandboxAttr(*cb_p)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns true if `decl` itself carries a non-inherited sandbox attribute on
+// the function, on a parameter, or on a parameter of an inline callback type.
+// Unlike `SingleDeclHasDirectSandboxAnnotations`, this ignores annotated
+// typedefs that `decl` only names, because typedef annotations apply to all
+// declarations that name the typedef.
+bool SingleDeclCarriesSandboxAttrs(const clang::FunctionDecl& decl) {
+  if (DeclCarriesDirectSandboxAttr(decl)) {
+    return true;
+  }
+  for (const clang::ParmVarDecl* param : decl.parameters()) {
+    if (DeclCarriesDirectSandboxAttr(*param) ||
+        InlineCallbackCarriesSandboxAttrs(*param)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+// Returns the names of the annotated callback and pointee typedefs that `decl`
+// names, keyed by their position in the signature: "r" for the return type,
+// "<i>" for parameter `i`, and "<i>.<j>" for parameter `j` of the inline
+// callback type of parameter `i`. An inline callback prototype that carries
+// sandbox annotations (own attributes or annotated typedefs) takes the place of
+// a callback typedef name at "<i>". See `IsAnnotatedTypedef`.
+absl::flat_hash_map<std::string, std::string> AnnotatedTypedefsByPosition(
+    const clang::FunctionDecl& decl, const ir::Library& library) {
+  absl::flat_hash_map<std::string, std::string> typedefs;
+  // Records the annotated typedef that `type` names at `position`. Returns
+  // false if `type` names no annotated typedef.
+  auto add = [&typedefs, &library](std::string position, clang::QualType type) {
+    const clang::TypedefNameDecl* td = FindCallbackTypedef(type);
+    if (td == nullptr) {
+      td = FindPointeeTypedef(type);
+    }
+    if (td == nullptr || !IsAnnotatedTypedef(*td, library)) {
+      return false;
+    }
+    typedefs.emplace(std::move(position), td->getQualifiedNameAsString());
+    return true;
+  };
+  add("r", decl.getReturnType());
+  for (unsigned i = 0; i < decl.getNumParams(); ++i) {
+    const clang::ParmVarDecl* param = decl.getParamDecl(i);
+    add(absl::StrCat(i), param->getType());
+    // `GetFunctionProtoTypeLoc` follows a callback typedef, which `add` already
+    // recorded, so only inspect inline prototypes here.
+    if (FindCallbackTypedef(param->getType()) != nullptr) {
+      continue;
+    }
+    std::optional<clang::FunctionProtoTypeLoc> ftl =
+        ast::GetFunctionProtoTypeLoc(param->getTypeSourceInfo());
+    if (!ftl.has_value()) {
+      continue;
+    }
+    bool annotated_callback = InlineCallbackCarriesSandboxAttrs(*param);
+    for (unsigned j = 0; j < ftl->getNumParams(); ++j) {
+      if (const clang::ParmVarDecl* cb_p = ftl->getParam(j);
+          cb_p != nullptr && add(absl::StrCat(i, ".", j), cb_p->getType())) {
+        annotated_callback = true;
+      }
+    }
+    if (annotated_callback) {
+      typedefs.emplace(absl::StrCat(i), "<annotated inline callback>");
+    }
+  }
+  return typedefs;
+}
+
+// Returns the declaration to build the IR of a function from: `decl` if it
+// carries own sandbox attributes, otherwise the first of `annotated_redecls`
+// that does. `ConvertFunctionToIR` takes no outer parameter attributes from
+// other redeclarations, so an unannotated library header declaration that only
+// names an annotated typedef must not win over the annotated declaration.
+const clang::FunctionDecl* SelectIrDecl(
+    const clang::FunctionDecl* decl,
+    const std::vector<const clang::FunctionDecl*>& annotated_redecls) {
+  if (SingleDeclCarriesSandboxAttrs(*decl)) {
+    return decl;
+  }
+  for (const clang::FunctionDecl* redecl : annotated_redecls) {
+    if (SingleDeclCarriesSandboxAttrs(*redecl)) {
+      return redecl;
+    }
+  }
+  if (!SingleDeclHasDirectSandboxAnnotations(*decl) &&
+      !annotated_redecls.empty()) {
+    return annotated_redecls.front();
+  }
+  return decl;
+}
+
+// Checks that a function is annotated in one place, for its declarations in
+// the active translation unit (all annotations are in the first input file).
+// - At most one declaration carries own sandbox attributes. Clang does not
+//   merge the sandbox attributes of other declarations into a declaration or
+//   parameter that has own ones, so annotations on two declarations would
+//   split up.
+// - The other declarations, for example library header declarations, may only
+//   name annotated typedefs that the annotated declaration names. For a
+//   parameter that names an annotated typedef only in another declaration,
+//   `ConvertFunctionToIR` takes the parameter of that declaration, which
+//   inherits only the first sandbox attribute.
+// - All declarations must name the same annotated typedef at each position.
+absl::Status CheckAnnotatedOnce(const clang::FunctionDecl& decl,
+                                const ir::Library& library) {
+  const std::string func_name = decl.getNameAsString();
+  const clang::FunctionDecl* annotated = nullptr;
+  for (const clang::FunctionDecl* redecl : decl.redecls()) {
+    if (!SingleDeclCarriesSandboxAttrs(*redecl)) {
+      continue;
+    }
+    if (annotated != nullptr) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "Function $0 has sandbox annotations on two declarations; annotate "
+          "it in one place",
+          func_name));
+    }
+    annotated = redecl;
+  }
+  absl::flat_hash_map<std::string, std::string> annotated_typedefs;
+  if (annotated != nullptr) {
+    annotated_typedefs = AnnotatedTypedefsByPosition(*annotated, library);
+  }
+  absl::flat_hash_map<std::string, std::string> typedef_names;
+  for (const clang::FunctionDecl* redecl : decl.redecls()) {
+    for (const auto& [position, name] :
+         AnnotatedTypedefsByPosition(*redecl, library)) {
+      auto [it, inserted] = typedef_names.try_emplace(position, name);
+      if (!inserted && it->second != name) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "Function $0 names different annotated typedefs, or an annotated "
+            "typedef and an annotated inline callback, at the same position "
+            "in two declarations; annotate it in one place",
+            func_name));
+      }
+      if (annotated != nullptr && !annotated_typedefs.contains(position)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "Function $0 has a declaration that names an annotated typedef "
+            "which its annotated declaration does not name; name the typedef "
+            "in the annotated declaration",
+            func_name));
+      }
+    }
+  }
+  return absl::OkStatus();
+}
+
+}  // namespace
+
+absl::Status SandboxedLibraryEmitter::CheckInFirstInputFile(
+    const clang::Decl& annotated_decl) const {
+  const clang::SourceManager& source_manager =
+      annotated_decl.getASTContext().getSourceManager();
+  auto check = [&](clang::SourceLocation loc) -> absl::Status {
+    loc = source_manager.getExpansionLoc(loc);
+    if (in_first_input_file_ && source_manager.isWrittenInMainFile(loc)) {
+      return absl::OkStatus();
+    }
+    return MakeStatusWithDiagnostic(
+        loc, absl::StatusCode::kInvalidArgument,
+        "sandbox annotations must be in the first input file (the annotation "
+        "file); later input files and headers must not contain any");
+  };
+  ABSL_RETURN_IF_ERROR(check(annotated_decl.getLocation()));
+  // An included file can supply the attributes of a declaration in the first
+  // input file, so also check where each own sandbox attribute is written.
+  for (const auto* attr :
+       annotated_decl.specific_attrs<clang::AnnotateAttr>()) {
+    if (!attr->isInherited() && attr->getAnnotation() == "sandbox") {
+      ABSL_RETURN_IF_ERROR(check(attr->getLocation()));
+    }
+  }
+  return absl::OkStatus();
+}
+
+absl::Status SandboxedLibraryEmitter::CheckAnnotatedTypedefsAcrossTUs(
+    const clang::FunctionDecl& decl, const std::string& linkage_name) {
+  auto [recorded_it, first] =
+      annotated_typedefs_by_func_.try_emplace(linkage_name);
+  absl::flat_hash_map<std::string, std::string>& recorded = recorded_it->second;
+  for (const clang::FunctionDecl* redecl : decl.redecls()) {
+    const absl::flat_hash_map<std::string, std::string> typedefs =
+        AnnotatedTypedefsByPosition(*redecl, library_ir_);
+    if (first) {
+      // `CheckAnnotatedOnce` checks that these declarations agree.
+      recorded.insert(typedefs.begin(), typedefs.end());
+      continue;
+    }
+    for (const auto& [position, name] : typedefs) {
+      if (auto it = recorded.find(position);
+          it == recorded.end() || it->second != name) {
+        return MakeStatusWithDiagnostic(
+            redecl->getLocation(), absl::StatusCode::kInvalidArgument,
+            absl::Substitute(
+                "Function $0 names $1 at a position where its declarations in "
+                "an earlier input file name a different annotated typedef or "
+                "none; name the same annotated typedefs in all declarations",
+                decl.getNameAsString(), name));
+      }
+    }
+  }
+  return absl::OkStatus();
+}
 
 absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
   constexpr absl::string_view kSandboxAnnotationPrefix = "sandbox_annotation_";
@@ -57,7 +392,6 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
       decl->getName().starts_with(kSandboxAnnotationPrefix)) {
     return ParseAnnotationWrapperFunc(*decl);
   }
-
   // Record callback typedef references before filtering out ignored functions
   // so that a typedef referenced only by an ignored function is not reported as
   // unused. Walk all redeclarations because the first declaration in the
@@ -99,65 +433,143 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
 
   bool has_unsupported_annotation = false;
   bool is_inlined = false;
+  // Clang merges attributes only into later redeclarations. Thus, collect the
+  // thunk annotations of all redeclarations, because the annotation of a later
+  // one (for example a definition after the declaration) is not visible on
+  // `decl`.
+  std::vector<SandboxAnnotation> thunk_annotations;
   for (const clang::FunctionDecl* redecl : decl->redecls()) {
     if (redecl->isInlined()) {
       is_inlined = true;
     }
     ABSL_ASSIGN_OR_RETURN(std::vector<SandboxAnnotation> redecl_annotations,
                           GetSandboxAnnotations(redecl));
-    for (const auto& ann : redecl_annotations) {
+    for (SandboxAnnotation& ann : redecl_annotations) {
       if (ann.name == "unsupported") {
         has_unsupported_annotation = true;
+      } else if (ann.name == "host_thunk" || ann.name == "sandboxee_thunk") {
+        thunk_annotations.push_back(std::move(ann));
       }
     }
   }
 
   bool is_host_thunk = false;
   bool is_sandboxee_thunk = false;
-  ABSL_ASSIGN_OR_RETURN(std::vector<SandboxAnnotation> annotations,
-                        GetSandboxAnnotations(decl));
-  for (const auto& ann : annotations) {
+  std::optional<std::string> host_thunk_target;
+  std::optional<std::string> sandboxee_thunk_target;
+  ir::Function* host_thunk_ir_func = nullptr;
+  ir::Function* sandboxee_thunk_ir_func = nullptr;
+  std::optional<ir::ThunkOverride> pending_host_thunk;
+  std::optional<ir::ThunkOverride> pending_sandboxee_thunk;
+  const clang::FunctionDecl* thunk_body_decl = decl;
+  for (const auto& ann : thunk_annotations) {
     if (ann.name == "host_thunk") {
       if (ann.args.empty()) {
         return absl::NotFoundError(
-            "Host thunk doesn't not specify the function name.");
+            "Host thunk does not specify the function name.");
+      }
+      // Take the thunk body from the definition, also when it is in a header
+      // that `--sapi_limit_scan_depth` does not visit. Other declarations of
+      // the thunk take the duplicate checks below. Without a definition there
+      // is no body to emit.
+      thunk_body_decl = decl->getDefinition();
+      if (thunk_body_decl == nullptr) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "Host thunk $0 has no definition in this translation unit; define "
+            "each thunk in the file that declares it",
+            func_name));
       }
       std::string target_func_name = ann.args[0];
-      auto* ir_func = library_ir_.FindFunction(target_func_name);
+      if (host_thunk_target.has_value() &&
+          *host_thunk_target != target_func_name) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "Host thunk $0 specifies conflicting target functions", func_name));
+      }
+      ir::Function* ir_func = library_ir_.FindFunction(target_func_name);
       if (ir_func == nullptr) {
         return absl::NotFoundError(
             absl::Substitute("Function $0 is not found, but has a host thunk.",
                              target_func_name));
       }
 
-      ABSL_ASSIGN_OR_RETURN(std::string body,
-                            ast::GetThunkSource(decl, target_func_name));
-      ir_func->host_thunk = ir::ThunkOverride{
+      ABSL_ASSIGN_OR_RETURN(
+          std::string body,
+          ast::GetThunkSource(thunk_body_decl, target_func_name));
+      ir::ThunkOverride thunk{
           .function_name = func_name,
           .body = std::move(body),
-          .declaration = ast::GetFunctionDeclaration(decl),
+          .declaration = ast::GetFunctionDeclaration(thunk_body_decl),
       };
+      if (ir_func->host_thunk.has_value() &&
+          (ir_func->host_thunk->function_name != thunk.function_name ||
+           ir_func->host_thunk->body != thunk.body ||
+           ir_func->host_thunk->declaration != thunk.declaration)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "Function $0 has conflicting SANDBOX_HOST_THUNK definitions",
+            target_func_name));
+      }
+      host_thunk_ir_func = ir_func;
+      pending_host_thunk = std::move(thunk);
+      host_thunk_target = std::move(target_func_name);
       is_host_thunk = true;
     } else if (ann.name == "sandboxee_thunk") {
       if (ann.args.empty()) {
         return absl::NotFoundError(
-            "Sandboxee thunk doesn't not specify the function name.");
+            "Sandboxee thunk does not specify the function name.");
+      }
+      thunk_body_decl = decl->getDefinition();
+      if (thunk_body_decl == nullptr) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "Sandboxee thunk $0 has no definition in this translation unit; "
+            "define each thunk in the file that declares it",
+            func_name));
       }
       std::string target_func_name = ann.args[0];
-      auto* ir_func = library_ir_.FindFunction(target_func_name);
+      if (sandboxee_thunk_target.has_value() &&
+          *sandboxee_thunk_target != target_func_name) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "Sandboxee thunk $0 specifies conflicting target functions",
+            func_name));
+      }
+      ir::Function* ir_func = library_ir_.FindFunction(target_func_name);
       if (ir_func == nullptr) {
         return absl::NotFoundError(absl::Substitute(
             "Function $0 is not found, but has a sandboxee thunk.",
             target_func_name));
       }
-      ABSL_ASSIGN_OR_RETURN(std::string body, ast::GetThunkSource(decl));
-      ir_func->sandboxee_thunk = ir::ThunkOverride{
+      ABSL_ASSIGN_OR_RETURN(std::string body,
+                            ast::GetThunkSource(thunk_body_decl));
+      ir::ThunkOverride thunk{
           .function_name = func_name,
           .body = std::move(body),
-          .declaration = ast::GetFunctionDeclaration(decl),
+          .declaration = ast::GetFunctionDeclaration(thunk_body_decl),
       };
+      if (ir_func->sandboxee_thunk.has_value() &&
+          (ir_func->sandboxee_thunk->function_name != thunk.function_name ||
+           ir_func->sandboxee_thunk->body != thunk.body ||
+           ir_func->sandboxee_thunk->declaration != thunk.declaration)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "Function $0 has conflicting SANDBOX_SANDBOXEE_THUNK definitions",
+            target_func_name));
+      }
+      sandboxee_thunk_ir_func = ir_func;
+      pending_sandboxee_thunk = std::move(thunk);
+      sandboxee_thunk_target = std::move(target_func_name);
       is_sandboxee_thunk = true;
     }
+  }
+
+  if (is_host_thunk && is_sandboxee_thunk) {
+    return absl::InvalidArgumentError(
+        absl::Substitute("Function $0 cannot be both SANDBOX_HOST_THUNK and "
+                         "SANDBOX_SANDBOXEE_THUNK",
+                         func_name));
+  }
+  if (has_unsupported_annotation && (is_host_thunk || is_sandboxee_thunk)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "Function $0 cannot combine SANDBOX_UNSUPPORTED with a thunk "
+        "annotation",
+        func_name));
   }
 
   // Skip non-thunk inline or internal-linkage helper definitions in headers,
@@ -168,25 +580,70 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
     return absl::OkStatus();
   }
 
-  // Deduplicate identical (name, canonical signature) declarations across the
-  // annotation file and library headers while allowing distinct C++ overloads.
-  auto [_, inserted] = used_funcs_.insert({func_name, func_type});
-  if (!inserted) {
+  const std::vector<const clang::FunctionDecl*> unprocessed_annotated_redecls =
+      FindUnprocessedAnnotatedRedecls(*decl, tu_processed_func_decls_);
+  tu_processed_func_decls_.insert(decl);
+  if (thunk_body_decl != decl) {
+    tu_processed_func_decls_.insert(thunk_body_decl);
+  }
+  tu_processed_func_decls_.insert(unprocessed_annotated_redecls.begin(),
+                                  unprocessed_annotated_redecls.end());
+
+  // Deduplicate declarations of the same linkage symbol across the annotation
+  // file and library headers. Distinct C++ overloads have distinct mangled
+  // names, so only conflicting signatures for one symbol are rejected.
+  std::string linkage_name =
+      clang::ASTNameGenerator(decl->getASTContext()).getName(decl);
+  if (linkage_name.empty()) {
+    linkage_name = func_name;
+  }
+  ABSL_RETURN_IF_ERROR(CheckAnnotatedTypedefsAcrossTUs(*decl, linkage_name));
+  if (auto [it, inserted] = used_funcs_.insert({linkage_name, func_type});
+      !inserted) {
+    if (it->second != func_type) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "Function $0 has conflicting signatures across declarations: '$1' "
+          "vs '$2'",
+          func_name, it->second, func_type));
+    }
+    return absl::OkStatus();
+  }
+  ABSL_RETURN_IF_ERROR(CheckAnnotatedOnce(*decl, library_ir_));
+  if (has_unsupported_annotation) {
+    return absl::OkStatus();
+  }
+  if (is_host_thunk) {
+    host_thunk_ir_func->host_thunk = *std::move(pending_host_thunk);
     return absl::OkStatus();
   }
 
-  if (has_unsupported_annotation || is_host_thunk) {
-    return absl::OkStatus();
-  }
-
+  const clang::FunctionDecl* ir_decl =
+      SelectIrDecl(decl, unprocessed_annotated_redecls);
   ABSL_ASSIGN_OR_RETURN(
       ir::Function ir_func,
       ConvertFunctionToIR(
-          decl, ConversionContext{
-                    .record_annotations = library_ir_.record_annotations,
-                    .callback_typedefs = library_ir_.callback_typedefs,
-                    .pointee_contracts = library_ir_.pointee_contracts,
-                }));
+          ir_decl, ConversionContext{
+                       .record_annotations = library_ir_.record_annotations,
+                       .callback_typedefs = library_ir_.callback_typedefs,
+                       .pointee_contracts = library_ir_.pointee_contracts,
+                   }));
+  if (is_sandboxee_thunk) {
+    // EmitSandboxeeSrc and EmitHostSrc always emit sandboxee thunks with
+    // `extern "C"` linkage, so the IR function name must stay unmangled even if
+    // the annotation file did not wrap the thunk in an `extern "C"` block.
+    ir_func.name = func_name;
+  }
+  auto [ir_it, ir_inserted] =
+      emitted_ir_func_linkages_.emplace(ir_func.name, linkage_name);
+  if (!ir_inserted && ir_it->second != linkage_name) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "Function $0 collides with already emitted symbol '$1'", func_name,
+        ir_func.name));
+  }
+  if (is_sandboxee_thunk) {
+    sandboxee_thunk_ir_func->sandboxee_thunk =
+        *std::move(pending_sandboxee_thunk);
+  }
   auto record_ir_param_typedef = [&](const ir::Parameter& p) {
     if (const auto* cb = p.As<ir::CallbackParam>();
         cb != nullptr && cb->typedef_name.has_value()) {
@@ -201,12 +658,6 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
   }
   for (const ir::Parameter& p : ir_func.parameters) {
     record_ir_param_typedef(p);
-  }
-  if (is_sandboxee_thunk) {
-    // EmitSandboxeeSrc and EmitHostSrc always emit sandboxee thunks with
-    // `extern "C"` linkage, so the IR function name must stay unmangled even if
-    // the annotation file did not wrap the thunk in an `extern "C"` block.
-    ir_func.name = func_name;
   }
   library_ir_.functions.push_back(std::move(ir_func));
   return absl::OkStatus();
@@ -250,6 +701,26 @@ absl::Status SandboxedLibraryEmitter::ParseAnnotationWrapperFunc(
       "sandbox annotations are only supported on structs, but this annotates a "
       "$0 declaration",
       annotated->getDeclKindName()));
+}
+
+absl::Status SandboxedLibraryEmitter::ParseRecordAnnotations(
+    const clang::RecordDecl& decl) {
+  ABSL_ASSIGN_OR_RETURN(RecordAnnotations record_annotations,
+                        sapi::ParseRecordAnnotations(decl));
+  for (const auto& member : record_annotations.member_annotations) {
+    if (member.callback_typedef.has_value()) {
+      referenced_callback_typedefs_.insert(*member.callback_typedef);
+      used_callback_typedefs_.insert(*member.callback_typedef);
+    }
+  }
+  std::string name = record_annotations.name;
+  if (!library_ir_.record_annotations
+           .try_emplace(name, std::move(record_annotations))
+           .second) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "record $0 has more than one SANDBOX_ANNOTATE_STRUCT", name));
+  }
+  return absl::OkStatus();
 }
 
 absl::Status SandboxedLibraryEmitter::AddTypedef(clang::TypedefNameDecl* decl) {
@@ -357,28 +828,49 @@ absl::Status SandboxedLibraryEmitter::ParsePointeeContract(
   return absl::OkStatus();
 }
 
-/**
- * Extracts the literal string value from a VarDecl if it exists.
- * Example: constexpr char kFoo[] = "foo"; -> returns "foo"
- */
-std::optional<std::string> getStringFromVarDecl(const clang::VarDecl* VD) {
-  if (!VD) return std::nullopt;
+namespace {
 
-  // 1. Get the initializer expression (the RHS of the '=')
-  const clang::Expr* Init = VD->getAnyInitializer();
-  if (!Init) return std::nullopt;
-
-  // 2. Strip away "sugar" nodes like ImplicitCasts,
-  // MaterializeTemporaryExpr, or ParenExprs
-  const clang::Expr* Unwrapped = Init->IgnoreParenImpCasts();
-
-  // 3. Attempt to cast the expression to a StringLiteral
-  if (const auto* SL = clang::dyn_cast<clang::StringLiteral>(Unwrapped)) {
-    return SL->getString().str();
+// Extracts a string initializer from `decl` (such as `SANDBOX_HOST_CODE` or
+// `SANDBOX_SANDBOXEE_CODE`), supporting both `char[]` string-literal
+// initializers and `constexpr const char*` expressions.
+absl::StatusOr<std::string> EvaluateVarString(const clang::VarDecl& decl,
+                                              absl::string_view ann_name) {
+  const clang::Expr* init = decl.getAnyInitializer();
+  if (init != nullptr && !init->isValueDependent() &&
+      !init->isTypeDependent() && !init->containsErrors()) {
+    if (const auto* str_lit =
+            llvm::dyn_cast<clang::StringLiteral>(init->IgnoreParenImpCasts());
+        str_lit != nullptr) {
+      if (str_lit->isOrdinary() || str_lit->isUTF8()) {
+        return str_lit->getString().str();
+      }
+      return absl::InvalidArgumentError(absl::Substitute(
+          "variable $0: `$1` must be initialized with an ordinary or UTF-8 "
+          "string literal",
+          decl.getNameAsString(), ann_name));
+    }
+    const clang::QualType init_type = init->getType().getCanonicalType();
+    const clang::QualType char_type =
+        init_type->isPointerType()
+            ? init_type->getPointeeType()
+            : (init_type->isArrayType()
+                   ? init_type->castAsArrayTypeUnsafe()->getElementType()
+                   : clang::QualType());
+    if (!char_type.isNull() &&
+        (char_type->isCharType() || char_type->isChar8Type())) {
+      if (std::optional<std::string> str =
+              init->tryEvaluateString(decl.getASTContext());
+          str.has_value()) {
+        return *std::move(str);
+      }
+    }
   }
-
-  return std::nullopt;
+  return absl::InvalidArgumentError(absl::Substitute(
+      "variable $0: `$1` must be initialized with a string literal",
+      decl.getNameAsString(), ann_name));
 }
+
+}  // namespace
 
 absl::Status SandboxedLibraryEmitter::AddVar(clang::VarDecl* decl) {
   if (const auto* lexical_parent =
@@ -395,10 +887,17 @@ absl::Status SandboxedLibraryEmitter::AddVar(clang::VarDecl* decl) {
       // source text.
       library_ir_.host_state_vars.push_back(
           absl::StrCat(ast::GetSourceWithoutAnnotations(decl), ";"));
-    } else if (ann.name == "host_code") {
-      library_ir_.host_code = getStringFromVarDecl(decl);
-    } else if (ann.name == "sandboxee_code") {
-      library_ir_.sandboxee_code = getStringFromVarDecl(decl);
+    } else if (ann.name == "host_code" || ann.name == "sandboxee_code") {
+      ABSL_ASSIGN_OR_RETURN(std::string code,
+                            EvaluateVarString(*decl, ann.name));
+      std::optional<std::string>& slot = (ann.name == "host_code")
+                                             ? library_ir_.host_code
+                                             : library_ir_.sandboxee_code;
+      if (slot.has_value() && *slot != code) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "conflicting `$0` definitions across declarations", ann.name));
+      }
+      slot = std::move(code);
     }
   }
   return absl::OkStatus();

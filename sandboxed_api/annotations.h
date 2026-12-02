@@ -22,6 +22,14 @@
 
 // NOTE: this functionality is experimental and may change in the future.
 
+// Put all sandbox annotations of a library in its annotation file: the first
+// file in `annotations` of `cc_sandboxed_library` (or, without `annotations`,
+// the first header in `hdrs`). To annotate a library function, typedef, struct,
+// or class, declare it again in that file (structs and classes with
+// `SANDBOX_ANNOTATE_STRUCT`). The generator rejects sandbox annotations in
+// other input files and in included headers, and annotations of one function
+// on more than one declaration.
+
 // Marks a public function declaration as unsupported for sandboxing, with a
 // brief explanation of why. By default, all non-inline external functions in
 // the library header files are selected for sandboxing; functions marked with

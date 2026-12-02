@@ -98,6 +98,19 @@ class EmitterBase {
     return absl::OkStatus();
   };
 
+  // Resets any per-translation-unit AST tracking state before the current
+  // translation unit's ASTContext is destroyed.
+  virtual void EndTranslationUnit() {}
+
+  // Returns an error if `annotated_decl`, which carries own sandbox
+  // attributes, is outside the input file that holds the annotations of the
+  // library. The generator calls it for each such declaration in
+  // `sandboxed_library_gen` mode.
+  virtual absl::Status CheckInFirstInputFile(
+      const clang::Decl& annotated_decl) const {
+    return absl::OkStatus();
+  }
+
   // Adds an include to the list of includes to be rendered.
   void AddIncludes(const IncludeInfo* include);
 
