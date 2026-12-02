@@ -42,29 +42,49 @@
 //                       int* y SANDBOX_OUT_PTR,
 //                       int* z SANDBOX_OUT_PTR);
 //
-// For callbacks, synchronous callbacks passed as function-pointer parameters
-// (`R (*cb)(Args...)`) and invoked only during the outer call are supported
-// directly (no special macro is needed on the function pointer itself). We
-// currently assume that the callback is a host function and that the caller is
-// a sandbox function. In that case:
-// - IN still denotes that the data is input to the function (the callback,
-//   so syncs from sandbox to host),
-// - For outparams, OUT still denotes data flows out of the function (the
-//   callback, so syncs from host to sandbox).
-//
-// On a callback, place pointer annotations on the callback's own pointer
-// parameters. If the library header declares the callback via a `typedef`,
-// expand the function pointer inline in the function declaration when its
-// pointer parameters need per-call annotations, or annotate the `typedef`
-// declaration (which is required when using `SANDBOX_LIFETIME_OUTER_CALL` on a
-// callback return value).
+// For callbacks:
+// - Synchronous single-shot callbacks passed as inline function-pointer
+//   parameters (`R (*cb)(Args...)`) and invoked at most once during the outer
+//   call are supported directly.
+// - Defining a callback `typedef` enables the cases below. For example:
+//     SANDBOX_CALLBACK_IDEMPOTENT typedef int (*my_cb)(
+//         void* ctx SANDBOX_HOST_OPAQUE_PTR,
+//         const uint8_t* buf SANDBOX_IN_PTR SANDBOX_BYTE_SIZED_BY(n),
+//         size_t n);
+//   This enables:
+//   1. Retained / persistent callbacks stored by the sandbox and invoked across
+//      subsequent calls (use the callback `typedef` as the parameter type).
+//   2. Returning a callback function pointer from a sandboxed function (use the
+//      callback `typedef` as the return type).
+//   3. Struct function-pointer fields (use the callback `typedef` as the field
+//      type inside `SANDBOX_ANNOTATE_STRUCT(struct Foo { my_cb cb; };)`, or
+//      annotate an unused/sandbox-only function-pointer field with
+//      `SANDBOX_OPAQUE_PTR`).
+//   Cases 1-3 require the `typedef` to return `void` or a scalar. A callback
+//   `typedef` that returns a pointer (for example with
+//   `SANDBOX_LIFETIME_OUTER_CALL`) only works as a per-call callback parameter.
+// - Add `SANDBOX_CALLBACK_IDEMPOTENT` to an inline callback parameter or to the
+//   callback `typedef` (not to a parameter that uses the `typedef`) when the
+//   callback may be invoked more than once (either multiple times within one
+//   call or across retained calls); without it, host callbacks default to
+//   single-shot and CHECK-fail on a second invocation.
+// - Direction annotations on callback parameters are relative to the callback:
+//   - `SANDBOX_IN_PTR` denotes input to the host callback (synced from sandbox
+//     to host).
+//   - `SANDBOX_OUT_PTR` denotes output from the host callback (synced from host
+//     to sandbox).
 //
 // Callbacks are not supported when:
-// - The sandbox retains the callback to invoke after the outer call returns
-//   (persistent callbacks, such as error or log handlers).
-// - The function pointer is a struct member.
-// - The callback takes `long double`, `__int128`, by-value struct, or variadic
-//   (`...`) arguments, more than 10 arguments, or returns a function pointer.
+// - The callback takes `long double`, `__int128`, by-value struct, non-opaque
+//   callback-bearing struct pointer, or variadic (`...`) arguments, takes more
+//   than 10 arguments, or returns a function pointer.
+// - A struct containing callbacks is passed or returned by value, or returned
+//   by non-opaque pointer (pass as a pointer parameter with `SANDBOX_IN_PTR` /
+//   `SANDBOX_OUT_PTR` / `SANDBOX_INOUT_PTR`, or pass/return via
+//   `SANDBOX_OPAQUE_PTR`).
+// - A callback field appears inside a struct's array member, a union, or a C++
+//   base class (arrays of callback-bearing structs passed as sized pointer
+//   parameters are supported).
 //
 // Placement and type support rules:
 // - Parameter annotations are placed after the parameter name (for example,
