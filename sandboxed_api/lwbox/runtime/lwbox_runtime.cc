@@ -289,8 +289,8 @@ void* ContextBindingRegistry::HostBufferFor(const sapi::SandboxBase& sandbox,
   return host_ptr;
 }
 
-void SyncFromSandboxToHost(sapi::SandboxBase& sandbox, uintptr_t remote_ptr,
-                           void* host_ptr, size_t bytes) {
+void SyncFromSandboxToHost(const sapi::SandboxBase& sandbox,
+                           uintptr_t remote_ptr, void* host_ptr, size_t bytes) {
   if (remote_ptr == 0 || host_ptr == nullptr || bytes == 0) {
     return;
   }
@@ -398,8 +398,8 @@ std::vector<char> ReadNullTerminatedArray(
 }
 
 GlobalStringRegistry* GlobalStringRegistry::Instance() {
-  static GlobalStringRegistry* instance = new GlobalStringRegistry();
-  return instance;
+  static absl::NoDestructor<GlobalStringRegistry> instance;
+  return instance.get();
 }
 
 const char* GlobalStringRegistry::GetOrFetch(sapi::SandboxBase& sandbox,
@@ -408,9 +408,12 @@ const char* GlobalStringRegistry::GetOrFetch(sapi::SandboxBase& sandbox,
     return nullptr;
   }
 
+  const uint64_t session_id = SandboxSessionId(sandbox);
+  const StringKey key{&sandbox, session_id, remote_ptr};
+
   {
     absl::MutexLock lock(mutex_);
-    auto it = strings_.find(remote_ptr);
+    auto it = strings_.find(key);
     if (it != strings_.end()) {
       return it->second.c_str();
     }
@@ -422,33 +425,45 @@ const char* GlobalStringRegistry::GetOrFetch(sapi::SandboxBase& sandbox,
       << "Failed to fetch remote string at " << remote_ptr;
 
   absl::MutexLock lock(mutex_);
-  auto [it, inserted] = strings_.insert({remote_ptr, *std::move(remote_str)});
+  auto [it, inserted] = strings_.try_emplace(key, *std::move(remote_str));
+  if (inserted) {
+    size_t& used_bytes = bytes_per_session_[SessionKey{&sandbox, session_id}];
+    used_bytes += it->second.size() + 1;
+    CHECK_LE(used_bytes, kMaxGlobalStringBytesPerSandbox)
+        << "GlobalStringRegistry exceeded per-session byte limit ("
+        << kMaxGlobalStringBytesPerSandbox << " bytes) while caching string at "
+        << remote_ptr;
+  }
   return it->second.c_str();
 }
 
 SandboxeeCallbackRegistry* SandboxeeCallbackRegistry::Instance() {
-  static SandboxeeCallbackRegistry* instance = new SandboxeeCallbackRegistry();
-  return instance;
+  static absl::NoDestructor<SandboxeeCallbackRegistry> instance;
+  return instance.get();
 }
 
-void SandboxeeCallbackRegistry::PurgeStaleSessionLocked(
+void SandboxeeCallbackRegistry::EraseEntriesForSandboxLocked(
     const sapi::SandboxBase& sandbox) {
-  const sapi::RPCChannel* channel = sandbox.rpc_channel();
-  if (channel == nullptr) {
-    return;
-  }
-  const uint64_t session_id = channel->session_id();
-  auto [it, inserted] = active_session_.try_emplace(&sandbox, session_id);
-  if (inserted || it->second == session_id) {
-    return;
-  }
-  it->second = session_id;
   absl::erase_if(by_target_, [&sandbox](const auto& entry) {
-    return std::get<1>(entry.first) == &sandbox;
+    return entry.first.sandbox == &sandbox;
   });
   absl::erase_if(by_thunk_, [&sandbox](const auto& entry) {
     return entry.second.sandbox == &sandbox;
   });
+}
+
+void SandboxeeCallbackRegistry::PurgeStaleSessionLocked(
+    const sapi::SandboxBase& sandbox, uint64_t session_id) {
+  auto [it, inserted] = active_session_.try_emplace(&sandbox, session_id);
+  if (inserted || it->second == session_id) {
+    return;
+  }
+  CHECK(it->second == 0 || (session_id != 0 && session_id >= it->second))
+      << "SandboxeeCallbackRegistry accessed with stale or terminated sandbox "
+         "session "
+      << session_id << " while active session is " << it->second;
+  it->second = session_id;
+  EraseEntriesForSandboxLocked(sandbox);
 }
 
 absl::StatusOr<uintptr_t> SandboxeeCallbackRegistry::ThunkFor(
@@ -459,17 +474,25 @@ absl::StatusOr<uintptr_t> SandboxeeCallbackRegistry::ThunkFor(
     return 0;
   }
 
+  const uint64_t session_id = SandboxSessionId(sandbox);
   absl::MutexLock lock(mutex_);
-  PurgeStaleSessionLocked(sandbox);
+  PurgeStaleSessionLocked(sandbox, session_id);
   const TargetKey key{&pool, &sandbox, fn};
   if (auto it = by_target_.find(key); it != by_target_.end()) {
     return it->second;
   }
 
-  for (uintptr_t thunk : pool.thunks) {
+  // Start after the slot given out last, so that a released slot is not
+  // reused at once.
+  const size_t n = pool.thunks.size();
+  size_t& cursor = next_slot_idx_[&pool];
+  for (size_t i = 0; i < n; ++i) {
+    const size_t idx = (cursor + i) % n;
+    const uintptr_t thunk = pool.thunks[idx];
     if (by_thunk_.contains(thunk)) {
       continue;
     }
+    cursor = idx + 1;
     by_thunk_.emplace(thunk, Binding{&pool, &sandbox, fn});
     by_target_.emplace(key, thunk);
     return thunk;
@@ -487,8 +510,9 @@ std::optional<uintptr_t> SandboxeeCallbackRegistry::LookUpThunk(
   if (thunk == 0) {
     return std::nullopt;
   }
+  const uint64_t session_id = SandboxSessionId(sandbox);
   absl::MutexLock lock(mutex_);
-  PurgeStaleSessionLocked(sandbox);
+  PurgeStaleSessionLocked(sandbox, session_id);
   auto it = by_thunk_.find(thunk);
   if (it == by_thunk_.end()) {
     return std::nullopt;
@@ -521,12 +545,7 @@ void SandboxeeCallbackRegistry::ForgetSandbox(
     const sapi::SandboxBase& sandbox) {
   absl::MutexLock lock(mutex_);
   active_session_.erase(&sandbox);
-  absl::erase_if(by_target_, [&sandbox](const auto& entry) {
-    return std::get<1>(entry.first) == &sandbox;
-  });
-  absl::erase_if(by_thunk_, [&sandbox](const auto& entry) {
-    return entry.second.sandbox == &sandbox;
-  });
+  EraseEntriesForSandboxLocked(sandbox);
 }
 
 HostCallbackRegistry* HostCallbackRegistry::Instance() {
@@ -555,8 +574,9 @@ void HostCallbackRegistry::PurgeStaleSessionLocked(
 }
 
 absl::StatusOr<uintptr_t> HostCallbackRegistry::TrampolineForFactory(
-    sapi::SandboxBase& sandbox, absl::string_view typedef_name, uintptr_t fn,
-    bool idempotent, size_t stack_arg_count, HandlerFactory make_handler) {
+    const sapi::SandboxBase& sandbox, absl::string_view typedef_name,
+    uintptr_t fn, bool idempotent, size_t stack_arg_count,
+    HandlerFactory make_handler) {
   // Null is not a callback: keep it null and consume no trampoline slot.
   if (fn == 0) {
     return 0;
@@ -667,7 +687,7 @@ std::optional<uintptr_t> HostCallbackRegistry::LookUpTrampoline(
   return it->second.fn;
 }
 
-void HostCallbackRegistry::Release(sapi::SandboxBase& sandbox,
+void HostCallbackRegistry::Release(const sapi::SandboxBase& sandbox,
                                    uintptr_t trampoline) {
   if (trampoline == 0) {
     return;
@@ -699,7 +719,7 @@ void HostCallbackRegistry::Release(sapi::SandboxBase& sandbox,
   }
 }
 
-void HostCallbackRegistry::ForgetSandbox(sapi::SandboxBase& sandbox) {
+void HostCallbackRegistry::ForgetSandbox(const sapi::SandboxBase& sandbox) {
   sapi::RPCChannel* channel = sandbox.rpc_channel();
   const std::optional<uint64_t> current_session =
       channel != nullptr ? std::optional<uint64_t>(channel->session_id())

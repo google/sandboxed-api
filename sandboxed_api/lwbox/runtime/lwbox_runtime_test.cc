@@ -459,6 +459,60 @@ TEST(LwboxRuntimeTest, GlobalStringRegistryFailureCheckFails) {
       "Failed to fetch remote string");
 }
 
+TEST(LwboxRuntimeTest,
+     GlobalStringRegistryIsolatesSandboxesAndSessionsWhileKeepingCStrValid) {
+  MockRPCChannel channel_a1;
+  MockRPCChannel channel_a2;
+  MockRPCChannel channel_b;
+  MockSandbox sandbox_a(&channel_a1);
+  MockSandbox sandbox_b(&channel_b);
+
+  void* same_remote_addr = reinterpret_cast<void*>(0xAA10);
+  const std::string str_a1 = "alpha_v1";
+  const std::string str_b = "bravo";
+  const std::string str_a2 = "alpha_v2_after_restart";
+
+  EXPECT_CALL(channel_a1, Strlen(same_remote_addr))
+      .WillOnce(Return(str_a1.size()));
+  EXPECT_CALL(channel_a1, CopyFromSandbox(0xAA10, _))
+      .WillOnce([&](uintptr_t, absl::Span<char> dst) {
+        std::memcpy(dst.data(), str_a1.data(), str_a1.size());
+        return str_a1.size();
+      });
+
+  EXPECT_CALL(channel_b, Strlen(same_remote_addr))
+      .WillOnce(Return(str_b.size()));
+  EXPECT_CALL(channel_b, CopyFromSandbox(0xAA10, _))
+      .WillOnce([&](uintptr_t, absl::Span<char> dst) {
+        std::memcpy(dst.data(), str_b.data(), str_b.size());
+        return str_b.size();
+      });
+
+  auto* reg = GlobalStringRegistry::Instance();
+  const char* res_a1 = reg->GetOrFetch(sandbox_a, same_remote_addr);
+  const char* res_b = reg->GetOrFetch(sandbox_b, same_remote_addr);
+  EXPECT_STREQ(res_a1, "alpha_v1");
+  EXPECT_STREQ(res_b, "bravo");
+  EXPECT_NE(res_a1, res_b);
+
+  // Simulate `sandbox_a.Restart()` by swapping in a fresh `RPCChannel` with a
+  // new monotonic `session_id()`.
+  sandbox_a.set_channel(&channel_a2);
+  EXPECT_CALL(channel_a2, Strlen(same_remote_addr))
+      .WillOnce(Return(str_a2.size()));
+  EXPECT_CALL(channel_a2, CopyFromSandbox(0xAA10, _))
+      .WillOnce([&](uintptr_t, absl::Span<char> dst) {
+        std::memcpy(dst.data(), str_a2.data(), str_a2.size());
+        return str_a2.size();
+      });
+
+  const char* res_a2 = reg->GetOrFetch(sandbox_a, same_remote_addr);
+  EXPECT_STREQ(res_a2, "alpha_v2_after_restart");
+  // Previously handed-out `SANDBOX_LIFETIME_GLOBAL` pointers remain valid.
+  EXPECT_STREQ(res_a1, "alpha_v1");
+  EXPECT_STREQ(res_b, "bravo");
+}
+
 // =========================================================================
 // SandboxeeCallbackRegistry Tests
 // =========================================================================
@@ -621,6 +675,20 @@ TEST(SandboxeeCallbackRegistryTest, LookUpThunkRoundTripsAndRejectsStrangers) {
             std::nullopt);
 }
 
+TEST(SandboxeeCallbackRegistryTest, LooksUpSessionOutsideLock) {
+  auto* reg = SandboxeeCallbackRegistry::Instance();
+  ScopedSandbox other;
+  MockRPCChannel channel;
+  ChannelLookupHookSandbox sandbox(&channel, [&] {
+    EXPECT_THAT(reg->ThunkFor(other.sandbox(), PoolB(), 0x22), IsOk());
+  });
+
+  absl::StatusOr<uintptr_t> thunk = reg->ThunkFor(sandbox, PoolA(), 0x11);
+  ASSERT_THAT(thunk, IsOk());
+  EXPECT_EQ(reg->LookUpThunk(sandbox, PoolA(), *thunk), 0x11u);
+  reg->ForgetSandbox(sandbox);
+}
+
 TEST(SandboxeeCallbackRegistryTest, ExhaustionIsLoudRatherThanReusingASlot) {
   auto* reg = SandboxeeCallbackRegistry::Instance();
   ScopedSandbox scoped;
@@ -689,6 +757,22 @@ TEST(SandboxeeCallbackRegistryTest, ForgetSandboxReleasesOnlyItsOwnSlots) {
   // The forgotten slot is reusable, and the surviving binding still dedups.
   EXPECT_THAT(reg->ThunkFor(keeper.sandbox(), PoolA(), 0x11),
               IsOkAndHolds(*kept));
+}
+
+TEST(SandboxeeCallbackRegistryTest, UseAfterTerminateCheckFails) {
+  auto* reg = SandboxeeCallbackRegistry::Instance();
+  ScopedSandbox scoped;
+  absl::StatusOr<uintptr_t> thunk =
+      reg->ThunkFor(scoped.sandbox(), PoolA(), 0x11);
+  ASSERT_THAT(thunk, IsOk());
+
+  // A terminated sandbox keeps its channel and session ID. Its functions are
+  // gone, so neither direction may use the binding.
+  scoped.sandbox().Terminate();
+  EXPECT_DEATH(reg->LookUpThunk(scoped.sandbox(), PoolA(), *thunk),
+               "stale or terminated sandbox session");
+  EXPECT_DEATH(reg->ThunkFor(scoped.sandbox(), PoolA(), 0x22).IgnoreError(),
+               "stale or terminated sandbox session");
 }
 
 TEST(CheckedToSizeTTest, ConvertsNonNegativeAndRejectsNegativeSignedValues) {
@@ -1916,6 +2000,64 @@ TEST(LwboxRuntimeTest, ContextBindingRegistryEnforcesMonotonicSession) {
   reg->BindSize(sb, &ctx, "len", 16);
   EXPECT_EQ(reg->GetSize(sb, &ctx, "len"), 16u);
   reg->ForgetSandbox(sb);
+}
+
+TEST(SandboxeeCallbackRegistryTest,
+     RovingCursorAvoidsImmediateSlotReuseAndRejectsStaleSession) {
+  auto* reg = SandboxeeCallbackRegistry::Instance();
+  ScopedSandbox scoped;
+
+  // Allocate and immediately release one thunk in 3-slot `PoolA`. The roving
+  // cursor must advance so the next allocation picks a different slot rather
+  // than immediately reusing the just-freed slot.
+  absl::StatusOr<uintptr_t> first =
+      reg->ThunkFor(scoped.sandbox(), PoolA(), 0x101);
+  ASSERT_THAT(first, IsOk());
+  reg->Release(*first);
+
+  absl::StatusOr<uintptr_t> second =
+      reg->ThunkFor(scoped.sandbox(), PoolA(), 0x202);
+  ASSERT_THAT(second, IsOk());
+  EXPECT_NE(*second, *first);
+
+  // Stale or null-channel session regression must CHECK-fail closed.
+  MockRPCChannel ch_older;
+  MockRPCChannel ch_newer;
+  MockSandbox sb(&ch_newer);
+  ASSERT_THAT(reg->ThunkFor(sb, PoolB(), 0x303), IsOk());
+  EXPECT_DEATH(
+      {
+        sb.set_channel(&ch_older);
+        reg->ThunkFor(sb, PoolB(), 0x404).IgnoreError();
+      },
+      "stale or terminated sandbox session");
+  EXPECT_DEATH(
+      {
+        sb.set_channel(nullptr);
+        reg->LookUpThunk(sb, PoolB(), *second);
+      },
+      "stale or terminated sandbox session");
+  reg->ForgetSandbox(sb);
+}
+
+TEST(LwboxRuntimeTest, GlobalStringRegistryEnforcesPerSessionByteCap) {
+  EXPECT_DEATH(
+      {
+        MockRPCChannel ch;
+        MockSandbox sb(&ch);
+        auto* reg = GlobalStringRegistry::Instance();
+        constexpr size_t kChunkLen = (9ULL << 20);  // 9 MiB each; 8 > 64 MiB.
+        EXPECT_CALL(ch, Strlen(_)).WillRepeatedly(Return(kChunkLen));
+        EXPECT_CALL(ch, CopyFromSandbox(_, _))
+            .WillRepeatedly([](uintptr_t, absl::Span<char> dst) {
+              std::memset(dst.data(), 'a', dst.size());
+              return dst.size();
+            });
+        for (size_t i = 1; i <= 8; ++i) {
+          reg->GetOrFetch(sb, reinterpret_cast<void*>(i * 0x10000));
+        }
+      },
+      "exceeded per-session byte limit");
 }
 
 TEST(LwboxRuntimeTest, RemoteAddressWrapAroundCheckFails) {

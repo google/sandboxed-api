@@ -68,7 +68,6 @@
 #include <memory>
 #include <optional>
 #include <string>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -233,25 +232,58 @@ class ContextBindingRegistry {
 };
 
 // Thread-safe registry for caching remote static/global C-strings in host
-// memory. Fetches the null-terminated string from the sandbox once and caches
-// the result so that returned pointers remain valid for the lifetime of the
-// process.
+// memory. Fetches the null-terminated string from the sandbox once per
+// `(sandbox, session_id, remote_ptr)` and caches the result so that returned
+// pointers remain valid for the lifetime of the process.
 class GlobalStringRegistry {
  public:
+  static constexpr size_t kMaxGlobalStringBytesPerSandbox = 64ULL << 20;
+
   static GlobalStringRegistry* Instance();
 
-  // Returns a pointer to the cached host C-string for the given remote pointer.
-  // If not already cached, fetches the string from the sandbox via
-  // sandbox.GetCString() and stores it.
+  // Returns a pointer to the cached host C-string for the given remote pointer
+  // in `sandbox`'s active session. If not already cached, fetches the string
+  // from the sandbox via `sandbox.GetCString()` and stores it.
   // Returns nullptr if remote_ptr is null.
-  // CHECK-fails if fetching the string from the sandbox fails.
+  // CHECK-fails if fetching the string from the sandbox fails or if the
+  // cumulative cached bytes for the session exceed
+  // `kMaxGlobalStringBytesPerSandbox`.
   const char* GetOrFetch(sapi::SandboxBase& sandbox, const void* remote_ptr);
 
  private:
+  friend class absl::NoDestructor<GlobalStringRegistry>;
+
+  struct StringKey {
+    const sapi::SandboxBase* sandbox;
+    uint64_t session_id;
+    const void* remote_ptr;
+
+    friend bool operator==(const StringKey&, const StringKey&) = default;
+    template <typename H>
+    friend H AbslHashValue(H h, const StringKey& key) {
+      return H::combine(std::move(h), key.sandbox, key.session_id,
+                        key.remote_ptr);
+    }
+  };
+
+  struct SessionKey {
+    const sapi::SandboxBase* sandbox;
+    uint64_t session_id;
+
+    friend bool operator==(const SessionKey&, const SessionKey&) = default;
+    template <typename H>
+    friend H AbslHashValue(H h, const SessionKey& key) {
+      return H::combine(std::move(h), key.sandbox, key.session_id);
+    }
+  };
+
   GlobalStringRegistry() = default;
 
   absl::Mutex mutex_;
-  absl::node_hash_map<const void*, std::string> strings_
+  // Uses `node_hash_map` so `std::string::c_str()` pointers handed to callers
+  // stay valid across future insertions and rehashes.
+  absl::node_hash_map<StringKey, std::string> strings_ ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_map<SessionKey, size_t> bytes_per_session_
       ABSL_GUARDED_BY(mutex_);
 };
 
@@ -284,7 +316,7 @@ struct ThunkPool {
 // function pointer variable, as calling a sandboxee-controlled address on the
 // host would allow arbitrary host control-flow hijacking (CFI bypass). Instead,
 // every incoming sandboxee address is bound here to one of a fixed set of
-// compiler-emitted static host thunk functions (`sapi_thunk_<typedef>_0..7`)
+// compiler-emitted static host thunk functions (`sapi_thunk_<typedef>_0..31`)
 // living in host `.text`. When called by the host, the thunk looks up its
 // target address here and dispatches the call into the sandboxee via RPC, so
 // the untrusted address is only ever jumped to inside the sandboxee's own fault
@@ -324,8 +356,8 @@ class SandboxeeCallbackRegistry {
 
   // Returns `thunk`'s slot to its pool. Safely no-ops on 0, and CHECK-fails if
   // `thunk` is not a currently bound thunk. Calling a released thunk is a
-  // use-after-free of the binding and the generated thunk will CHECK-fail
-  // rather than call a stale target.
+  // use-after-free of the binding. The generated thunk CHECK-fails until the
+  // slot is bound again, which happens only after all other slots were used.
   void Release(uintptr_t thunk);
 
   // Releases every slot held on behalf of `sandbox`. Call when a sandbox goes
@@ -334,6 +366,8 @@ class SandboxeeCallbackRegistry {
   void ForgetSandbox(const sapi::SandboxBase& sandbox);
 
  private:
+  friend class absl::NoDestructor<SandboxeeCallbackRegistry>;
+
   struct Binding {
     const ThunkPool* pool;
     const sapi::SandboxBase* sandbox;
@@ -343,18 +377,35 @@ class SandboxeeCallbackRegistry {
   // Identifies a target: the same sandboxee function reached through two
   // different callback typedefs needs two different thunks, because the thunks
   // have different signatures.
-  using TargetKey =
-      std::tuple<const ThunkPool*, const sapi::SandboxBase*, uintptr_t>;
+  struct TargetKey {
+    const ThunkPool* pool;
+    const sapi::SandboxBase* sandbox;
+    uintptr_t fn;
+
+    friend bool operator==(const TargetKey&, const TargetKey&) = default;
+    template <typename H>
+    friend H AbslHashValue(H h, const TargetKey& key) {
+      return H::combine(std::move(h), key.pool, key.sandbox, key.fn);
+    }
+  };
 
   SandboxeeCallbackRegistry() = default;
 
-  void PurgeStaleSessionLocked(const sapi::SandboxBase& sandbox)
+  void EraseEntriesForSandboxLocked(const sapi::SandboxBase& sandbox)
+      ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
+  // Makes `session_id` the active session of `sandbox` and drops the entries
+  // of an earlier session. The caller gets `session_id` before it locks
+  // `mutex_`, because the lookup can wait for the sandboxee.
+  void PurgeStaleSessionLocked(const sapi::SandboxBase& sandbox,
+                               uint64_t session_id)
       ABSL_EXCLUSIVE_LOCKS_REQUIRED(mutex_);
 
   absl::Mutex mutex_;
   absl::flat_hash_map<uintptr_t, Binding> by_thunk_ ABSL_GUARDED_BY(mutex_);
   absl::flat_hash_map<TargetKey, uintptr_t> by_target_ ABSL_GUARDED_BY(mutex_);
   absl::flat_hash_map<const sapi::SandboxBase*, uint64_t> active_session_
+      ABSL_GUARDED_BY(mutex_);
+  absl::flat_hash_map<const ThunkPool*, size_t> next_slot_idx_
       ABSL_GUARDED_BY(mutex_);
 };
 
@@ -417,7 +468,7 @@ class HostCallbackRegistry {
   // A null `fn` is not a callback: it is returned unchanged and consumes no
   // slot, so that a library's `if (s->cb)` keeps working.
   template <typename F>
-  absl::StatusOr<uintptr_t> TrampolineFor(sapi::SandboxBase& sandbox,
+  absl::StatusOr<uintptr_t> TrampolineFor(const sapi::SandboxBase& sandbox,
                                           absl::string_view typedef_name,
                                           uintptr_t fn, F&& handler,
                                           bool idempotent = false) {
@@ -461,10 +512,10 @@ class HostCallbackRegistry {
   // Unregisters `trampoline` in `sandbox` and removes its binding. Safely
   // no-ops on 0, and CHECK-fails if `trampoline` is not currently registered
   // for `sandbox`.
-  void Release(sapi::SandboxBase& sandbox, uintptr_t trampoline);
+  void Release(const sapi::SandboxBase& sandbox, uintptr_t trampoline);
 
   // Unregisters and removes every trampoline held on behalf of `sandbox`.
-  void ForgetSandbox(sapi::SandboxBase& sandbox);
+  void ForgetSandbox(const sapi::SandboxBase& sandbox);
 
  private:
   friend class absl::NoDestructor<HostCallbackRegistry>;
@@ -510,11 +561,10 @@ class HostCallbackRegistry {
 
   HostCallbackRegistry() = default;
 
-  absl::StatusOr<uintptr_t> TrampolineForFactory(sapi::SandboxBase& sandbox,
-                                                 absl::string_view typedef_name,
-                                                 uintptr_t fn, bool idempotent,
-                                                 size_t stack_arg_count,
-                                                 HandlerFactory make_handler);
+  absl::StatusOr<uintptr_t> TrampolineForFactory(
+      const sapi::SandboxBase& sandbox, absl::string_view typedef_name,
+      uintptr_t fn, bool idempotent, size_t stack_arg_count,
+      HandlerFactory make_handler);
 
   void PurgeStaleSessionLocked(const sapi::SandboxBase& sandbox,
                                uint64_t session_id)
@@ -533,8 +583,8 @@ class HostCallbackRegistry {
 // null.
 // CHECK-fails if the sandbox RPCChannel is null or if copying from the sandbox
 // fails.
-void SyncFromSandboxToHost(sapi::SandboxBase& sandbox, uintptr_t remote_ptr,
-                           void* host_ptr, size_t bytes);
+void SyncFromSandboxToHost(const sapi::SandboxBase& sandbox,
+                           uintptr_t remote_ptr, void* host_ptr, size_t bytes);
 
 // Converts an integral or enum size/handle expression to `size_t`, aborting via
 // `CHECK` if a signed value is negative (or exceeds `size_t`) so untrusted
