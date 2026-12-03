@@ -26,6 +26,7 @@
 #include <string>
 #include <utility>
 
+#include "absl/base/config.h"  // IWYU pragma: keep
 #include "absl/memory/memory.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
@@ -33,6 +34,10 @@
 #include "absl/strings/str_cat.h"
 #include "sandboxed_api/sandbox2/util.h"
 #include "sandboxed_api/util/fileops.h"
+
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+#include <sanitizer/msan_interface.h>
+#endif
 
 namespace sandbox2 {
 
@@ -89,6 +94,11 @@ absl::StatusOr<std::unique_ptr<Buffer>> Buffer::Expand(
     // when this function returns.
     return absl::ErrnoToStatus(errno, "Could not map buffer fd");
   }
+  // MemorySanitizer does not intercept mremap(), so the shadow of the new
+  // mapping may be stale. The contents are backed by the fd and initialized.
+#ifdef ABSL_HAVE_MEMORY_SANITIZER
+  __msan_unpoison(new_buf_, size);
+#endif
   other->buf_ = new_buf_;
   other->size_ = size;
   return other;

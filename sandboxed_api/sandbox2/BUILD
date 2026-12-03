@@ -975,7 +975,7 @@ cc_library(
     deps = [
         ":util",
         "//sandboxed_api/util:fileops",
-        "@abseil-cpp//absl/base:core_headers",
+        "@abseil-cpp//absl/base:config",
         "@abseil-cpp//absl/memory",
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_macros",
