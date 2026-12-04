@@ -356,6 +356,10 @@ absl::StatusOr<PointeeContract> ParsePointeeContract(
 
 std::string ResolveContextName(absl::string_view context);
 
+// Strips surrounding ASCII whitespace and an optional leading `::` scope
+// qualifier from a thunk target identifier argument.
+std::string NormalizeScopedIdentifierArg(absl::string_view raw);
+
 }  // namespace sapi
 
 #endif  // SANDBOXED_API_TOOLS_CLANG_GENERATOR_ANNOTATIONS_H_

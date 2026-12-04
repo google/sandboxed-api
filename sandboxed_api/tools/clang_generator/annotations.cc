@@ -1639,4 +1639,10 @@ std::string ResolveContextName(absl::string_view context) {
   return std::string(context);
 }
 
+std::string NormalizeScopedIdentifierArg(absl::string_view raw) {
+  absl::string_view trimmed = absl::StripAsciiWhitespace(raw);
+  absl::ConsumePrefix(&trimmed, "::");
+  return std::string(absl::StripAsciiWhitespace(trimmed));
+}
+
 }  // namespace sapi

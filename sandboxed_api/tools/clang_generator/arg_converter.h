@@ -40,9 +40,13 @@ struct ConversionContext {
 };
 
 // Builds a declarative Function IR from a Clang FunctionDecl and its AST
-// annotations.
+// annotations. When `has_host_thunk` is true, parameters and return values
+// that cannot be marshaled across the sandbox boundary fall back to placeholder
+// IR entries so host-thunked functions still populate forward declarations and
+// symbol tables.
 absl::StatusOr<sapi::ir::Function> ConvertFunctionToIR(
-    const clang::FunctionDecl* func_decl, const ConversionContext& conv_ctx);
+    const clang::FunctionDecl* func_decl, const ConversionContext& conv_ctx,
+    bool has_host_thunk = false);
 
 // The outcome of building a callback typedef's invoker.
 struct InvokerConversion {

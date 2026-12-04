@@ -335,8 +335,19 @@
                     SANDBOX_INTERNAL_STRINGIFY_NEST(binding_expr))]]
 
 // Annotations for sandboxee and host thunks.
-// These just mean that we also emit these into the sandbox / host code.
-// They can be used to hook function calls.
+//
+// `SANDBOX_HOST_THUNK(func_name)` replaces the generated host shim for
+// `func_name` with the annotated function body (emitted under `func_name`'s
+// linkage symbol) and suppresses generation of the default sandboxee RPC
+// wrapper for `func_name`. When the host thunk needs to call into the sandbox,
+// pair it with a `SANDBOX_SANDBOXEE_THUNK(func_name)` or call another
+// annotated sandboxed function. A standalone `SANDBOX_HOST_THUNK` runs purely
+// on the host (for example, `free()` for `SANDBOX_LIFETIME_MALLOC` buffers or
+// a host-only helper).
+//
+// `SANDBOX_SANDBOXEE_THUNK(func_name)` emits the annotated function into the
+// sandboxee and generates a host-callable RPC wrapper under the thunk's own
+// name so the paired `SANDBOX_HOST_THUNK(func_name)` can call it.
 #define SANDBOX_SANDBOXEE_THUNK(func_name) \
   [[clang::annotate("sandbox", "sandboxee_thunk", #func_name)]]
 #define SANDBOX_HOST_THUNK(func_name) \

@@ -17,12 +17,14 @@
 
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
+#include "absl/strings/string_view.h"
 #include "clang/AST/Decl.h"
 #include "sandboxed_api/tools/clang_generator/annotations.h"
 #include "sandboxed_api/tools/clang_generator/emitter_base.h"
@@ -49,6 +51,15 @@ class SandboxedLibraryEmitter : public EmitterBase {
   ~SandboxedLibraryEmitter() override;
 
  private:
+  struct PendingThunkOverride {
+    bool is_host = false;
+    std::string raw_target_name;
+    std::string normalized_target_name;
+    std::string thunk_func_name;
+    std::string body_or_template;
+    std::string declaration;
+  };
+
   absl::Status AddFunction(clang::FunctionDecl* decl) override;
   absl::Status AddTypedef(clang::TypedefNameDecl* decl) override;
   absl::Status AddVar(clang::VarDecl* decl) override;
@@ -71,6 +82,10 @@ class SandboxedLibraryEmitter : public EmitterBase {
   absl::Status CheckAnnotatedTypedefsAcrossTUs(const clang::FunctionDecl& decl,
                                                const std::string& linkage_name);
 
+  // Returns true if a pending `SANDBOX_HOST_THUNK` targets `linkage_name`
+  // (the exact symbol key that `PostParseAllFiles()` resolves).
+  bool HasMatchingPendingHostThunk(absl::string_view linkage_name) const;
+
   // `SANDBOX_ANNOTATE_*` macros place an annotation-only shadow declaration
   // inside an inline `sandbox_annotation_<line>()` function body so that it
   // does not collide with the real declaration. Unwraps that function body and
@@ -87,6 +102,7 @@ class SandboxedLibraryEmitter : public EmitterBase {
   // Function declarations already processed in the active translation unit;
   // cleared at the end of each translation unit in `EndTranslationUnit()`.
   absl::flat_hash_set<const clang::FunctionDecl*> tu_processed_func_decls_;
+  std::vector<PendingThunkOverride> pending_thunks_;
   // Maps the linkage name of each processed function (mangled for C++, plain
   // for `extern "C"` functions) to its canonical type.
   absl::flat_hash_map<std::string, std::string> used_funcs_;

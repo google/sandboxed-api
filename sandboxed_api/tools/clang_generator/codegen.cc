@@ -1115,6 +1115,25 @@ std::string WireTypeName(const ir::Parameter& param) {
 }
 
 // Emits the C++ parameter type declaration for the host wrapper.
+// Finds the first `(*` or `(&` abstract declarator at template angle-bracket
+// depth 0 (outside `<...>`), returning its starting offset.
+std::optional<size_t> FindTopLevelDeclaratorSlot(absl::string_view type_name) {
+  int angle_depth = 0;
+  for (size_t i = 0; i + 1 < type_name.size(); ++i) {
+    const char c = type_name[i];
+    if (c == '<') {
+      ++angle_depth;
+    } else if (c == '>' && (i == 0 || type_name[i - 1] != '-') &&
+               angle_depth > 0) {
+      --angle_depth;
+    } else if (angle_depth == 0 && c == '(' &&
+               (type_name[i + 1] == '*' || type_name[i + 1] == '&')) {
+      return i;
+    }
+  }
+  return std::nullopt;
+}
+
 std::string EmitHostParamDecl(const ir::Parameter& param) {
   return std::visit(
       absl::Overload{
@@ -1143,6 +1162,25 @@ std::string EmitHostParamDecl(const ir::Parameter& param) {
                         ir::CppStringParam, ir::OpaquePointerParam,
                         ir::StructSyncParam>,
                 "Unhandled parameter payload type in EmitHostParamDecl!");
+            if constexpr (std::is_same_v<T, ir::VoidParam>) {
+              // Unannotated function-pointer, pointer-to-array, or
+              // reference-to- function/array types on host-thunked functions
+              // store a canonical declarator such as `int (*)(void *)` or `int
+              // (&)[4]`, where the identifier belongs inside `(*...)` /
+              // `(&...)` outside any template argument list.
+              if (std::optional<size_t> slot_pos =
+                      FindTopLevelDeclaratorSlot(param.type.canonical_name);
+                  slot_pos.has_value()) {
+                if (const size_t close_pos =
+                        param.type.canonical_name.find(')', *slot_pos + 2);
+                    close_pos != std::string::npos) {
+                  std::string sep = close_pos > *slot_pos + 2 ? " " : "";
+                  return absl::StrCat(
+                      param.type.canonical_name.substr(0, close_pos), sep,
+                      param.name, param.type.canonical_name.substr(close_pos));
+                }
+              }
+            }
             return absl::Substitute("$0 $1", param.type.canonical_name,
                                     param.name);
           },
@@ -2496,23 +2534,33 @@ $4    };
 
 void EmitFuncDecl(std::string& out, const ir::Function& func) {
   std::string ret = "void";
+  bool use_trailing_return = false;
   if (func.return_value) {
     if (const auto* cb = func.return_value->As<ir::SandboxeeCallbackParam>()) {
       absl::StrAppend(&out, EmitCallbackTypedefAlias(*func.return_value, *cb));
       ret = CallbackTypedefAliasName(cb->typedef_name);
     } else {
       ret = func.return_value->type.canonical_name;
+      if (func.return_value->Is<ir::VoidParam>() &&
+          FindTopLevelDeclaratorSlot(ret).has_value()) {
+        use_trailing_return = true;
+      }
     }
   }
-  absl::StrAppend(&out,
-                  absl::Substitute("extern \"C\" $0 $1(", ret, func.name));
+  absl::StrAppend(
+      &out, absl::Substitute("extern \"C\" $0 $1(",
+                             use_trailing_return ? "auto" : ret, func.name));
   for (size_t i = 0; i < func.parameters.size(); ++i) {
     if (i > 0) {
       absl::StrAppend(&out, ", ");
     }
     absl::StrAppend(&out, EmitHostParamDecl(func.parameters[i]));
   }
-  absl::StrAppend(&out, ")");
+  if (use_trailing_return) {
+    absl::StrAppend(&out, ") -> ", ret);
+  } else {
+    absl::StrAppend(&out, ")");
+  }
 }
 
 void EmitWrapperDecl(std::string& out, const ir::Function& func) {
@@ -2569,8 +2617,15 @@ absl::StatusOr<std::string> FinalizeCode(
 // EmitSandboxeeHdr
 // -----------------------------------------------------------------------------
 
+bool ShouldSkipSandboxeeWrapper(const ir::Function& func) {
+  return func.host_thunk.has_value() && !func.sandboxee_thunk.has_value();
+}
+
 bool HasStringType(const ir::Library& library) {
   for (const auto& func : library.functions) {
+    if (ShouldSkipSandboxeeWrapper(func)) {
+      continue;
+    }
     if (func.return_value &&
         func.return_value->type.kind == ir::TypeKind::kString) {
       return true;
@@ -2612,7 +2667,7 @@ absl::StatusOr<std::string> EmitSandboxeeHdr(
   std::vector<const ir::Function*> sorted_funcs = GetSortedFunctions(library);
 
   for (const auto* func : sorted_funcs) {
-    if (func->sandboxee_thunk) {
+    if (func->sandboxee_thunk || ShouldSkipSandboxeeWrapper(*func)) {
       continue;
     }
     EmitWrapperDecl(out, *func);
@@ -2646,6 +2701,9 @@ absl::StatusOr<std::string> EmitSandboxeeSrc(
   std::vector<const ir::Function*> sorted_funcs = GetSortedFunctions(library);
 
   for (const auto* func : sorted_funcs) {
+    if (ShouldSkipSandboxeeWrapper(*func)) {
+      continue;
+    }
     // An invoker stands for no library function, so there is nothing to
     // declare and nothing to link against.
     if (!func->invoker_for_typedef) {
@@ -2829,6 +2887,9 @@ absl::StatusOr<std::string> EmitSandboxeeSrc(
         absl::Substitute("\"$0sandboxed_api/lenval_core.h\"", kIncludePrefix));
   }
   for (const auto* func : sorted_funcs) {
+    if (ShouldSkipSandboxeeWrapper(*func)) {
+      continue;
+    }
     if (func->return_value &&
         func->return_value->type.kind == ir::TypeKind::kString) {
       sandboxee_includes.insert("<string>");
@@ -2876,7 +2937,7 @@ absl::StatusOr<std::string> EmitSandboxeeMain(const GeneratorOptions& options,
   // by its `retain` attribute, and has no library symbol to reference.
   std::vector<const ir::Function*> sorted_funcs;
   for (const ir::Function* func : GetSortedFunctions(library)) {
-    if (!func->invoker_for_typedef) {
+    if (!func->invoker_for_typedef && !ShouldSkipSandboxeeWrapper(*func)) {
       sorted_funcs.push_back(func);
     }
   }

@@ -700,6 +700,167 @@ TEST(EmitSandboxeeTest, MainReferencesEveryLibraryFunction) {
                            ContainsRegex(R"(int main\(\)[^}]*reset\(\);)")));
 }
 
+TEST(EmitSandboxeeTest, MainSkipsHostOnlyThunkedFunctions) {
+  ir::Function host_only{
+      .name = "host_only_free",
+      .host_thunk =
+          ir::ThunkOverride{
+              .function_name = "host_only_free_host",
+              .body = "void host_only_free(void* p) { (void)p; }",
+          },
+  };
+  ir::Function paired_thunk{
+      .name = "paired_api",
+      .host_thunk =
+          ir::ThunkOverride{
+              .function_name = "paired_api_host",
+              .body = "int paired_api(int x) { return paired_api_sb(x); }",
+          },
+      .sandboxee_thunk =
+          ir::ThunkOverride{
+              .function_name = "paired_api_sb",
+              .body = "int paired_api_sb(int x) { return paired_api(x); }",
+          },
+  };
+  ir::Library library{
+      .name = "testlib",
+      .functions = {host_only, paired_thunk, ir::Function{.name = "reset"}},
+  };
+
+  absl::StatusOr<std::string> main = EmitSandboxeeMain(TestOptions(), library);
+  ASSERT_THAT(main, IsOk());
+  EXPECT_THAT(*main, Not(HasSubstr("host_only_free")));
+  EXPECT_THAT(*main, AllOf(HasSubstr("extern \"C\" void paired_api();"),
+                           HasSubstr("extern \"C\" void reset();")));
+}
+
+TEST(EmitSandboxeeTest, HostOnlyStringThunkPrunesStringAndLenvalIncludes) {
+  ir::Function host_only_str{
+      .name = "host_only_str",
+      .return_value =
+          ir::Parameter{
+              .name = "sapi_ret_arg",
+              .type = {.kind = ir::TypeKind::kString,
+                       .canonical_name = "std::string"},
+              .is_return_value = true,
+              .payload =
+                  ir::CppStringParam{.form = ir::CppStringParam::Form::kValue,
+                                     .direction = PointerDir::kOut},
+          },
+      .parameters =
+          {
+              ir::Parameter{
+                  .name = "s",
+                  .type = {.kind = ir::TypeKind::kString,
+                           .canonical_name = "std::string*"},
+                  .payload =
+                      ir::CppStringParam{
+                          .form = ir::CppStringParam::Form::kPointer,
+                          .direction = PointerDir::kInOut,
+                      },
+              },
+          },
+      .host_thunk =
+          ir::ThunkOverride{
+              .function_name = "host_only_str_host",
+              .body =
+                  "std::string host_only_str(std::string* s) { return *s; }",
+          },
+  };
+  ir::Library library{
+      .name = "testlib",
+      .functions = {host_only_str, ir::Function{.name = "reset"}},
+  };
+
+  absl::StatusOr<std::string> hdr =
+      EmitSandboxeeHdr(TestOptions(), library, {});
+  absl::StatusOr<std::string> src =
+      EmitSandboxeeSrc(TestOptions(), library, {});
+  absl::StatusOr<std::string> host = EmitHostSrc(TestOptions(), library, {});
+  ASSERT_THAT(hdr, IsOk());
+  ASSERT_THAT(src, IsOk());
+  ASSERT_THAT(host, IsOk());
+
+  EXPECT_THAT(*hdr, Not(HasSubstr("lenval_core.h")));
+  EXPECT_THAT(*src, AllOf(Not(HasSubstr("lenval_core.h")),
+                          Not(HasSubstr("#include <string>"))));
+  EXPECT_THAT(*host, Not(HasSubstr("lenval_core.h")));
+}
+
+TEST(EmitSandboxeeTest,
+     VoidParamDeclaratorRewritingRespectsTemplateArgsAndReferences) {
+  ir::Function func{
+      .name = "complex_target",
+      .return_value =
+          ir::Parameter{
+              .name = "sapi_ret_arg",
+              .type = {.kind = ir::TypeKind::kPointer,
+                       .canonical_name = "int (&)[4]"},
+              .is_return_value = true,
+              .payload = ir::VoidParam{},
+          },
+      .parameters =
+          {
+              ir::Parameter{
+                  .name = "cb",
+                  .type = {.kind = ir::TypeKind::kPointer,
+                           .canonical_name = "int (*)(void *)"},
+                  .payload = ir::VoidParam{},
+              },
+              ir::Parameter{
+                  .name = "const_cb",
+                  .type = {.kind = ir::TypeKind::kPointer,
+                           .canonical_name = "int (*const)(void *)"},
+                  .payload = ir::VoidParam{},
+              },
+              ir::Parameter{
+                  .name = "arr",
+                  .type = {.kind = ir::TypeKind::kPointer,
+                           .canonical_name = "int (&)[4]"},
+                  .payload = ir::VoidParam{},
+              },
+              ir::Parameter{
+                  .name = "vec",
+                  .type = {.kind = ir::TypeKind::kPointer,
+                           .canonical_name = "std::vector<int (*)(void *)>"},
+                  .payload = ir::VoidParam{},
+              },
+              ir::Parameter{
+                  .name = "after_tmpl",
+                  .type =
+                      {.kind = ir::TypeKind::kPointer,
+                       .canonical_name =
+                           "Holder<decltype(p->x), int (*)(void *)> (*)[4]"},
+                  .payload = ir::VoidParam{},
+              },
+          },
+      .host_thunk =
+          ir::ThunkOverride{
+              .function_name = "complex_target_host",
+              .body = "void complex_target() {}",
+          },
+      .sandboxee_thunk =
+          ir::ThunkOverride{
+              .function_name = "complex_target_sb",
+              .body = "void complex_target_sb() {}",
+          },
+  };
+
+  absl::StatusOr<std::string> sandboxee =
+      EmitSandboxeeSrc(TestOptions(), LibraryWith(std::move(func)),
+                       /*includes=*/{});
+  ASSERT_THAT(sandboxee, IsOk());
+  EXPECT_THAT(*sandboxee,
+              AllOf(HasSubstr("extern \"C\" auto complex_target("),
+                    HasSubstr("int (*cb)(void*)"),
+                    HasSubstr("int (*const const_cb)(void*)"),
+                    HasSubstr("int (&arr)[4]"),
+                    HasSubstr("std::vector<int (*)(void*)> vec"),
+                    HasSubstr("Holder<decltype(p->x), int (*)(void*)> "
+                              "(*after_tmpl)[4]"),
+                    HasSubstr(") -> int (&)[4];")));
+}
+
 // ---------------------------------------------------------------------------
 // C++ strings and return values
 // ---------------------------------------------------------------------------

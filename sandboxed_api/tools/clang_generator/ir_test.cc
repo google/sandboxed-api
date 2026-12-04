@@ -6431,6 +6431,85 @@ TEST_F(IrConvertTest, RejectsStructSyncAccessPathsTraversingNestedUnions) {
                          "unions cannot be synchronized")));
 }
 
+TEST_F(IrConvertTest, ValidateAndLinkRejectsPlaceholderVoidParamWithoutThunk) {
+  Function param_placeholder{
+      .name = "_ZN5other9target_fnEPi",
+      .parameters = {Parameter{
+          .name = "raw",
+          .type = {.kind = TypeKind::kPointer, .canonical_name = "int *"},
+          .payload = VoidParam{},
+      }},
+  };
+  Library param_lib{.name = "MyLib", .functions = {param_placeholder}};
+  EXPECT_THAT(ValidateAndLinkLibraryIR(param_lib),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("placeholder VoidParam without a "
+                                 "SANDBOX_HOST_THUNK")));
+
+  param_lib.functions[0].host_thunk = ThunkOverride{
+      .function_name = "target_fn_host",
+      .body = "int target_fn_host(int* raw) { return 0; }",
+  };
+  EXPECT_THAT(ValidateAndLinkLibraryIR(param_lib), IsOk());
+
+  Function ret_placeholder{
+      .name = "_ZN5other9target_fnEv",
+      .return_value =
+          Parameter{
+              .name = "sapi_ret_arg",
+              .type = {.kind = TypeKind::kPointer, .canonical_name = "int *"},
+              .is_return_value = true,
+              .payload = VoidParam{},
+          },
+  };
+  Library ret_lib{.name = "MyLib", .functions = {ret_placeholder}};
+  EXPECT_THAT(ValidateAndLinkLibraryIR(ret_lib),
+              StatusIs(absl::StatusCode::kInternal,
+                       HasSubstr("placeholder VoidParam without a "
+                                 "SANDBOX_HOST_THUNK")));
+}
+
+TEST_F(IrConvertTest, ValidateAndLinkValidatesExplicitParamsOnHostThunkedFunc) {
+  // A host-thunked function may keep `VoidParam` placeholders, but explicit
+  // non-placeholder annotations (such as a broken `ElemCount` reference) must
+  // still be validated rather than silently ignored.
+  Function broken_thunked{
+      .name = "target_fn",
+      .parameters =
+          {
+              Parameter{
+                  .name = "raw",
+                  .type = {.kind = TypeKind::kPointer,
+                           .canonical_name = "void *"},
+                  .payload = VoidParam{},
+              },
+              Parameter{
+                  .name = "buf",
+                  .type = {.kind = TypeKind::kPointer,
+                           .canonical_name = "int *",
+                           .pointee = std::make_shared<TypeInfo>(TypeInfo{
+                               .kind = TypeKind::kScalar,
+                               .canonical_name = "int",
+                           })},
+                  .payload =
+                      BufferParam{
+                          .direction = PointerDir::kIn,
+                          .bounds = bounds::ElemCount{"missing_len"},
+                      },
+              },
+          },
+      .host_thunk =
+          ThunkOverride{
+              .function_name = "target_fn_host",
+              .body = "void target_fn_host(void* raw, int* buf) {}",
+          },
+  };
+  Library broken_lib{.name = "MyLib", .functions = {broken_thunked}};
+  EXPECT_THAT(
+      ValidateAndLinkLibraryIR(broken_lib),
+      StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("missing_len")));
+}
+
 }  // namespace
 }  // namespace ir
 }  // namespace sapi

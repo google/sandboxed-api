@@ -15,6 +15,7 @@
 #include "sandboxed_api/tools/clang_generator/sandboxed_library_emitter.h"
 
 #include <algorithm>
+#include <cstddef>
 #include <optional>
 #include <string>
 #include <utility>
@@ -326,6 +327,9 @@ absl::Status CheckAnnotatedOnce(const clang::FunctionDecl& decl,
   return absl::OkStatus();
 }
 
+constexpr absl::string_view kThunkTargetPlaceholder =
+    "__sapi_thunk_target_symbol_placeholder__";
+
 }  // namespace
 
 absl::Status SandboxedLibraryEmitter::CheckInFirstInputFile(
@@ -381,6 +385,24 @@ absl::Status SandboxedLibraryEmitter::CheckAnnotatedTypedefsAcrossTUs(
     }
   }
   return absl::OkStatus();
+}
+
+bool SandboxedLibraryEmitter::HasMatchingPendingHostThunk(
+    absl::string_view linkage_name) const {
+  // Match only the linkage name that `PostParseAllFiles()` resolves via
+  // `FindFunction()`. Matching unqualified or qualified C++ names would let
+  // same-named C++ functions skip annotation checks and keep placeholder
+  // `VoidParam` entries without an attached host thunk.
+  for (const PendingThunkOverride& p : pending_thunks_) {
+    if (!p.is_host) {
+      continue;
+    }
+    if (linkage_name == p.normalized_target_name ||
+        linkage_name == p.raw_target_name) {
+      return true;
+    }
+  }
+  return false;
 }
 
 absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
@@ -457,10 +479,8 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
   bool is_sandboxee_thunk = false;
   std::optional<std::string> host_thunk_target;
   std::optional<std::string> sandboxee_thunk_target;
-  ir::Function* host_thunk_ir_func = nullptr;
-  ir::Function* sandboxee_thunk_ir_func = nullptr;
-  std::optional<ir::ThunkOverride> pending_host_thunk;
-  std::optional<ir::ThunkOverride> pending_sandboxee_thunk;
+  std::optional<PendingThunkOverride> local_host_pending;
+  std::optional<PendingThunkOverride> local_sb_pending;
   const clang::FunctionDecl* thunk_body_decl = decl;
   for (const auto& ann : thunk_annotations) {
     if (ann.name == "host_thunk") {
@@ -479,38 +499,24 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
             "each thunk in the file that declares it",
             func_name));
       }
-      std::string target_func_name = ann.args[0];
+      std::string normalized_target = NormalizeScopedIdentifierArg(ann.args[0]);
       if (host_thunk_target.has_value() &&
-          *host_thunk_target != target_func_name) {
+          *host_thunk_target != normalized_target) {
         return absl::InvalidArgumentError(absl::Substitute(
             "Host thunk $0 specifies conflicting target functions", func_name));
       }
-      ir::Function* ir_func = library_ir_.FindFunction(target_func_name);
-      if (ir_func == nullptr) {
-        return absl::NotFoundError(
-            absl::Substitute("Function $0 is not found, but has a host thunk.",
-                             target_func_name));
-      }
-
       ABSL_ASSIGN_OR_RETURN(
-          std::string body,
-          ast::GetThunkSource(thunk_body_decl, target_func_name));
-      ir::ThunkOverride thunk{
-          .function_name = func_name,
-          .body = std::move(body),
+          std::string body_tmpl,
+          ast::GetThunkSource(thunk_body_decl, kThunkTargetPlaceholder));
+      local_host_pending = PendingThunkOverride{
+          .is_host = true,
+          .raw_target_name = ann.args[0],
+          .normalized_target_name = normalized_target,
+          .thunk_func_name = func_name,
+          .body_or_template = std::move(body_tmpl),
           .declaration = ast::GetFunctionDeclaration(thunk_body_decl),
       };
-      if (ir_func->host_thunk.has_value() &&
-          (ir_func->host_thunk->function_name != thunk.function_name ||
-           ir_func->host_thunk->body != thunk.body ||
-           ir_func->host_thunk->declaration != thunk.declaration)) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "Function $0 has conflicting SANDBOX_HOST_THUNK definitions",
-            target_func_name));
-      }
-      host_thunk_ir_func = ir_func;
-      pending_host_thunk = std::move(thunk);
-      host_thunk_target = std::move(target_func_name);
+      host_thunk_target = std::move(normalized_target);
       is_host_thunk = true;
     } else if (ann.name == "sandboxee_thunk") {
       if (ann.args.empty()) {
@@ -524,37 +530,24 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
             "define each thunk in the file that declares it",
             func_name));
       }
-      std::string target_func_name = ann.args[0];
+      std::string normalized_target = NormalizeScopedIdentifierArg(ann.args[0]);
       if (sandboxee_thunk_target.has_value() &&
-          *sandboxee_thunk_target != target_func_name) {
+          *sandboxee_thunk_target != normalized_target) {
         return absl::InvalidArgumentError(absl::Substitute(
             "Sandboxee thunk $0 specifies conflicting target functions",
             func_name));
       }
-      ir::Function* ir_func = library_ir_.FindFunction(target_func_name);
-      if (ir_func == nullptr) {
-        return absl::NotFoundError(absl::Substitute(
-            "Function $0 is not found, but has a sandboxee thunk.",
-            target_func_name));
-      }
       ABSL_ASSIGN_OR_RETURN(std::string body,
                             ast::GetThunkSource(thunk_body_decl));
-      ir::ThunkOverride thunk{
-          .function_name = func_name,
-          .body = std::move(body),
+      local_sb_pending = PendingThunkOverride{
+          .is_host = false,
+          .raw_target_name = ann.args[0],
+          .normalized_target_name = normalized_target,
+          .thunk_func_name = func_name,
+          .body_or_template = std::move(body),
           .declaration = ast::GetFunctionDeclaration(thunk_body_decl),
       };
-      if (ir_func->sandboxee_thunk.has_value() &&
-          (ir_func->sandboxee_thunk->function_name != thunk.function_name ||
-           ir_func->sandboxee_thunk->body != thunk.body ||
-           ir_func->sandboxee_thunk->declaration != thunk.declaration)) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "Function $0 has conflicting SANDBOX_SANDBOXEE_THUNK definitions",
-            target_func_name));
-      }
-      sandboxee_thunk_ir_func = ir_func;
-      pending_sandboxee_thunk = std::move(thunk);
-      sandboxee_thunk_target = std::move(target_func_name);
+      sandboxee_thunk_target = std::move(normalized_target);
       is_sandboxee_thunk = true;
     }
   }
@@ -572,12 +565,56 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
         func_name));
   }
 
-  // Skip non-thunk inline or internal-linkage helper definitions in headers,
-  // which execute in the caller's translation unit rather than across the
-  // sandbox link boundary.
+  // Skip non-thunk internal-linkage (`static` / anonymous-namespace) and
+  // `inline` / `constexpr` functions. They execute in the caller's translation
+  // unit rather than across the sandbox link boundary: generated host and
+  // sandboxee sources include the library headers, so `inline` functions
+  // already have definitions in every translation unit, and internal-linkage
+  // functions cannot be interposed at link time.
   if (!is_host_thunk && !is_sandboxee_thunk &&
       (is_inlined || !decl->isExternallyVisible())) {
     return absl::OkStatus();
+  }
+
+  // Non-inline external-linkage definitions in the main input file (e.g. a
+  // forgotten `SANDBOX_HOST_THUNK` / `SANDBOX_SANDBOXEE_THUNK` macro or a
+  // non-`static` helper) or carrying `SANDBOX_*` attributes must be rejected
+  // rather than silently dropped. Only unannotated non-inline definitions in
+  // included library headers are skipped.
+  if (!is_host_thunk && !is_sandboxee_thunk) {
+    if (const clang::FunctionDecl* def = decl->getDefinition();
+        def != nullptr) {
+      bool has_direct_sandbox_attrs = has_unsupported_annotation;
+      for (const clang::FunctionDecl* redecl : decl->redecls()) {
+        if (SingleDeclCarriesSandboxAttrs(*redecl)) {
+          has_direct_sandbox_attrs = true;
+          break;
+        }
+      }
+      const clang::SourceManager& sm = decl->getASTContext().getSourceManager();
+      const bool def_in_main_file =
+          sm.isInMainFile(sm.getExpansionLoc(def->getLocation()));
+      if (has_direct_sandbox_attrs) {
+        return MakeStatusWithDiagnostic(
+            def->getLocation(), absl::StatusCode::kInvalidArgument,
+            absl::Substitute(
+                "Non-inline function $0 has a definition body and sandbox "
+                "annotations; use SANDBOX_HOST_THUNK / SANDBOX_SANDBOXEE_THUNK "
+                "for thunks or declare the library function without a body.",
+                func_name));
+      }
+      if (in_first_input_file_ && def_in_main_file) {
+        return MakeStatusWithDiagnostic(
+            def->getLocation(), absl::StatusCode::kInvalidArgument,
+            absl::Substitute(
+                "External-linkage function $0 is defined in the annotation "
+                "file without SANDBOX_HOST_THUNK or SANDBOX_SANDBOXEE_THUNK; "
+                "mark helpers `static` (or place them in an anonymous "
+                "namespace) or add a thunk annotation.",
+                func_name));
+      }
+      return absl::OkStatus();
+    }
   }
 
   const std::vector<const clang::FunctionDecl*> unprocessed_annotated_redecls =
@@ -606,6 +643,12 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
           "vs '$2'",
           func_name, it->second, func_type));
     }
+    if (is_host_thunk) {
+      pending_thunks_.push_back(*std::move(local_host_pending));
+    } else if (local_sb_pending.has_value() &&
+               !unprocessed_annotated_redecls.empty()) {
+      pending_thunks_.push_back(*std::move(local_sb_pending));
+    }
     return absl::OkStatus();
   }
   ABSL_RETURN_IF_ERROR(CheckAnnotatedOnce(*decl, library_ir_));
@@ -613,25 +656,38 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
     return absl::OkStatus();
   }
   if (is_host_thunk) {
-    host_thunk_ir_func->host_thunk = *std::move(pending_host_thunk);
+    pending_thunks_.push_back(*std::move(local_host_pending));
     return absl::OkStatus();
   }
 
   const clang::FunctionDecl* ir_decl =
       SelectIrDecl(decl, unprocessed_annotated_redecls);
-  ABSL_ASSIGN_OR_RETURN(
-      ir::Function ir_func,
-      ConvertFunctionToIR(
-          ir_decl, ConversionContext{
-                       .record_annotations = library_ir_.record_annotations,
-                       .callback_typedefs = library_ir_.callback_typedefs,
-                       .pointee_contracts = library_ir_.pointee_contracts,
-                   }));
+  const bool has_host_thunk =
+      !is_sandboxee_thunk && HasMatchingPendingHostThunk(linkage_name);
+  ir::Function ir_func;
   if (is_sandboxee_thunk) {
+    ABSL_ASSIGN_OR_RETURN(
+        ir_func,
+        ConvertFunctionToIR(
+            ir_decl, ConversionContext{
+                         .record_annotations = library_ir_.record_annotations,
+                         .callback_typedefs = library_ir_.callback_typedefs,
+                         .pointee_contracts = library_ir_.pointee_contracts,
+                     }));
     // EmitSandboxeeSrc and EmitHostSrc always emit sandboxee thunks with
     // `extern "C"` linkage, so the IR function name must stay unmangled even if
     // the annotation file did not wrap the thunk in an `extern "C"` block.
     ir_func.name = func_name;
+  } else {
+    ABSL_ASSIGN_OR_RETURN(
+        ir_func, ConvertFunctionToIR(
+                     ir_decl,
+                     ConversionContext{
+                         .record_annotations = library_ir_.record_annotations,
+                         .callback_typedefs = library_ir_.callback_typedefs,
+                         .pointee_contracts = library_ir_.pointee_contracts,
+                     },
+                     has_host_thunk));
   }
   auto [ir_it, ir_inserted] =
       emitted_ir_func_linkages_.emplace(ir_func.name, linkage_name);
@@ -641,8 +697,7 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
         ir_func.name));
   }
   if (is_sandboxee_thunk) {
-    sandboxee_thunk_ir_func->sandboxee_thunk =
-        *std::move(pending_sandboxee_thunk);
+    pending_thunks_.push_back(*std::move(local_sb_pending));
   }
   auto record_ir_param_typedef = [&](const ir::Parameter& p) {
     if (const auto* cb = p.As<ir::CallbackParam>();
@@ -904,6 +959,62 @@ absl::Status SandboxedLibraryEmitter::AddVar(clang::VarDecl* decl) {
 }
 
 absl::Status SandboxedLibraryEmitter::PostParseAllFiles() {
+  for (bool host_pass : {true, false}) {
+    for (PendingThunkOverride& pending : pending_thunks_) {
+      if (pending.is_host != host_pass) {
+        continue;
+      }
+      ir::Function* ir_func =
+          library_ir_.FindFunction(pending.normalized_target_name);
+      if (ir_func == nullptr &&
+          pending.normalized_target_name != pending.raw_target_name) {
+        ir_func = library_ir_.FindFunction(pending.raw_target_name);
+      }
+      if (ir_func == nullptr) {
+        return absl::NotFoundError(absl::Substitute(
+            "Function $0 is not found, but has a $1 thunk.",
+            pending.raw_target_name, pending.is_host ? "host" : "sandboxee"));
+      }
+      if (pending.is_host) {
+        std::string body = std::move(pending.body_or_template);
+        if (const size_t pos = body.find(kThunkTargetPlaceholder);
+            pos != std::string::npos) {
+          body.replace(pos, kThunkTargetPlaceholder.size(), ir_func->name);
+        }
+        ir::ThunkOverride thunk{
+            .function_name = std::move(pending.thunk_func_name),
+            .body = std::move(body),
+            .declaration = std::move(pending.declaration),
+        };
+        if (ir_func->host_thunk.has_value() &&
+            (ir_func->host_thunk->function_name != thunk.function_name ||
+             ir_func->host_thunk->body != thunk.body ||
+             ir_func->host_thunk->declaration != thunk.declaration)) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "Function $0 has conflicting SANDBOX_HOST_THUNK definitions",
+              pending.raw_target_name));
+        }
+        ir_func->host_thunk = std::move(thunk);
+      } else {
+        ir::ThunkOverride thunk{
+            .function_name = std::move(pending.thunk_func_name),
+            .body = std::move(pending.body_or_template),
+            .declaration = std::move(pending.declaration),
+        };
+        if (ir_func->sandboxee_thunk.has_value() &&
+            (ir_func->sandboxee_thunk->function_name != thunk.function_name ||
+             ir_func->sandboxee_thunk->body != thunk.body ||
+             ir_func->sandboxee_thunk->declaration != thunk.declaration)) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "Function $0 has conflicting SANDBOX_SANDBOXEE_THUNK definitions",
+              pending.raw_target_name));
+        }
+        ir_func->sandboxee_thunk = std::move(thunk);
+      }
+    }
+  }
+  pending_thunks_.clear();
+
   // Report any annotated callback typedefs that are never referenced by a
   // callback parameter (the synthetic invoker generated for a typedef does not
   // count as a use).

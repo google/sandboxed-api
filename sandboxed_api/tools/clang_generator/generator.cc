@@ -24,7 +24,6 @@
 #include "absl/container/btree_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
-#include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
@@ -33,6 +32,8 @@
 #include "clang/AST/Attr.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclBase.h"
+#include "clang/AST/DeclCXX.h"
+#include "clang/AST/Mangle.h"
 #include "clang/AST/Type.h"
 #include "clang/AST/TypeLoc.h"
 #include "clang/Basic/Diagnostic.h"
@@ -191,9 +192,13 @@ void GeneratorASTVisitor::CollectFunctionTypes(
 }
 
 bool GeneratorASTVisitor::VisitFunctionDecl(clang::FunctionDecl* decl) {
-  if (decl->isCXXClassMember() ||  // Skip classes
-      decl->isTemplated()          // Skip function templates
-  ) {
+  // Deduction guides inherit from `FunctionDecl` and non-template guides are
+  // neither class members nor templated, but they have no runtime symbol and
+  // cannot be mangled by `ASTNameGenerator`.
+  if (decl->isCXXClassMember() ||                     // Skip classes
+      decl->isTemplated() ||                          // Skip function templates
+      llvm::isa<clang::CXXDeductionGuideDecl>(decl))  // Skip deduction guides
+  {
     return true;
   }
 
@@ -281,15 +286,9 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
   // Identify thunk declarations and their normalized target names before
   // collecting types so header-only thunk targets can contribute their
   // parameter/return types to `type_collector_`.
-  auto normalize_target = [](absl::string_view raw) {
-    absl::string_view trimmed = absl::StripAsciiWhitespace(raw);
-    absl::ConsumePrefix(&trimmed, "::");
-    return std::string(absl::StripAsciiWhitespace(trimmed));
-  };
-
   absl::flat_hash_set<std::string> thunk_targets;
+  absl::flat_hash_set<const clang::FunctionDecl*> main_file_thunks;
   absl::flat_hash_set<const clang::FunctionDecl*> seen_canonical_decls;
-  absl::flat_hash_set<const clang::FunctionDecl*> thunk_funcs;
   for (clang::FunctionDecl* func : visitor_.functions()) {
     if (func->getIdentifier() != nullptr &&
         func->getName().starts_with("sandbox_annotation_")) {
@@ -305,7 +304,7 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
         if (ann.name == "host_thunk" || ann.name == "sandboxee_thunk") {
           is_thunk = true;
           if (!ann.args.empty()) {
-            thunk_targets.insert(normalize_target(ann.args[0]));
+            thunk_targets.insert(NormalizeScopedIdentifierArg(ann.args[0]));
           }
         }
       }
@@ -315,7 +314,7 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
       check_one(redecl);
     }
     if (is_thunk) {
-      thunk_funcs.insert(func);
+      main_file_thunks.insert(func);
     } else {
       seen_canonical_decls.insert(func->getCanonicalDecl());
     }
@@ -327,6 +326,7 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
   // keeping the last declaration in the translation unit.
   std::vector<clang::FunctionDecl*> matched_header_functions;
   if (!thunk_targets.empty()) {
+    clang::ASTNameGenerator name_gen(context);
     absl::flat_hash_set<const clang::FunctionDecl*> matched_canonicals;
     const auto& header_funcs = visitor_.included_header_functions();
     for (auto it = header_funcs.rbegin(); it != header_funcs.rend(); ++it) {
@@ -336,11 +336,13 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
           matched_canonicals.contains(canonical)) {
         continue;
       }
-      const bool matches =
-          thunk_targets.contains(func->getQualifiedNameAsString()) ||
-          (func->isExternC() &&
-           thunk_targets.contains(func->getNameAsString()));
-      if (matches) {
+      // Match by linkage name so a thunk pulls in only the exact symbol that
+      // `PostParseAllFiles()` binds, not same-named C++ overloads.
+      std::string linkage_name = name_gen.getName(func);
+      if (linkage_name.empty()) {
+        linkage_name = func->getNameAsString();
+      }
+      if (thunk_targets.contains(linkage_name)) {
         matched_canonicals.insert(canonical);
         matched_header_functions.push_back(func);
       }
@@ -372,26 +374,23 @@ void GeneratorASTConsumer::HandleTranslationUnit(clang::ASTContext& context) {
     ReportIfError(context, td->getBeginLoc(), status);
   }
 
-  // `AddFunction` resolves a thunk target when it reaches the thunk, so add the
-  // matched header declarations before the input-file functions.
-  for (clang::FunctionDecl* func : matched_header_functions) {
-    absl::Status status = emitter_.AddFunction(func);
-    ReportIfError(context, func->getBeginLoc(), status);
-  }
-
-  // Add the thunks after the other input-file functions for the same reason: a
-  // thunk declaration (for example a `static` forward declaration) can precede
-  // its target in the translation unit.
-  for (const bool add_thunks : {false, true}) {
+  for (bool thunk_pass : {true, false}) {
     for (clang::FunctionDecl* func : visitor_.functions()) {
-      if ((func->getIdentifier() != nullptr &&
-           func->getName().starts_with("sandbox_annotation_")) ||
-          thunk_funcs.contains(func) != add_thunks) {
+      if (func->getIdentifier() != nullptr &&
+          func->getName().starts_with("sandbox_annotation_")) {
+        continue;
+      }
+      if (main_file_thunks.contains(func) != thunk_pass) {
         continue;
       }
       absl::Status status = emitter_.AddFunction(func);
       ReportIfError(context, func->getBeginLoc(), status);
     }
+  }
+
+  for (clang::FunctionDecl* func : matched_header_functions) {
+    absl::Status status = emitter_.AddFunction(func);
+    ReportIfError(context, func->getBeginLoc(), status);
   }
   emitter_.EndTranslationUnit();
 }

@@ -26,6 +26,7 @@
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/functional/overload.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -3112,7 +3113,8 @@ int ParamRedeclRank(const clang::ParmVarDecl* param,
 }  // namespace
 
 absl::StatusOr<sapi::ir::Function> ConvertFunctionToIR(
-    const clang::FunctionDecl* func_decl, const ConversionContext& conv_ctx) {
+    const clang::FunctionDecl* func_decl, const ConversionContext& conv_ctx,
+    bool has_host_thunk) {
   std::string name =
       clang::ASTNameGenerator(func_decl->getASTContext()).getName(func_decl);
   if (name.empty()) {
@@ -3140,11 +3142,34 @@ absl::StatusOr<sapi::ir::Function> ConvertFunctionToIR(
       }
     }
   }
+  auto has_direct_sandbox_attrs = [](const clang::Decl* d) {
+    auto anns = GetSandboxAnnotations(d);
+    return !anns.ok() || !anns->empty();
+  };
   if (!ret_type->isVoidType()) {
-    ABSL_ASSIGN_OR_RETURN(
-        ir_func.return_value,
-        ConvertParameterToIR("sapi_ret_arg", ret_type,
-                             FunctionReturnSource{func_decl}, conv_ctx));
+    absl::StatusOr<ir::Parameter> ret_ir = ConvertParameterToIR(
+        "sapi_ret_arg", ret_type, FunctionReturnSource{func_decl}, conv_ctx);
+    if (ret_ir.ok()) {
+      ir_func.return_value = std::move(*ret_ir);
+    } else if (has_host_thunk) {
+      if (has_direct_sandbox_attrs(func_decl)) {
+        LOG(WARNING) << "Ignoring return annotation error on host-thunked "
+                        "function "
+                     << ir_func.name << ": " << ret_ir.status();
+      }
+      ir::TypeInfo ret_ti = QualTypeToTypeInfo(ret_type).value_or(ir::TypeInfo{
+          .kind = ir::TypeKind::kPointer,
+          .canonical_name = ret_type.getCanonicalType().getAsString(),
+      });
+      ir_func.return_value = ir::Parameter{
+          .name = "sapi_ret_arg",
+          .type = std::move(ret_ti),
+          .is_return_value = true,
+          .payload = ir::VoidParam{},
+      };
+    } else {
+      return ret_ir.status();
+    }
   }
 
   ir_func.parameters.reserve(func_decl->getNumParams());
@@ -3180,11 +3205,32 @@ absl::StatusOr<sapi::ir::Function> ConvertFunctionToIR(
     if (name.empty()) {
       name = absl::StrFormat("sapi_arg%zu", i);
     }
-    ABSL_ASSIGN_OR_RETURN(
-        ir::Parameter ir_param,
-        ConvertParameterToIR(name, param->getType(), FunctionParamSource{param},
-                             conv_ctx));
-    ir_func.parameters.push_back(std::move(ir_param));
+    absl::StatusOr<ir::Parameter> ir_param = ConvertParameterToIR(
+        name, param->getType(), FunctionParamSource{param}, conv_ctx);
+    if (ir_param.ok()) {
+      ir_func.parameters.push_back(std::move(*ir_param));
+    } else if (has_host_thunk) {
+      if (has_direct_sandbox_attrs(param)) {
+        LOG(WARNING) << "Ignoring parameter annotation error on host-thunked "
+                        "function "
+                     << ir_func.name << " parameter " << name << ": "
+                     << ir_param.status();
+      }
+      ir::TypeInfo ti =
+          QualTypeToTypeInfo(param->getType())
+              .value_or(ir::TypeInfo{
+                  .kind = ir::TypeKind::kPointer,
+                  .canonical_name =
+                      param->getType().getCanonicalType().getAsString(),
+              });
+      ir_func.parameters.push_back(ir::Parameter{
+          .name = std::move(name),
+          .type = std::move(ti),
+          .payload = ir::VoidParam{},
+      });
+    } else {
+      return ir_param.status();
+    }
   }
 
   // Note: alias_ptr linking is performed later by ValidateAndLinkLibraryIR,

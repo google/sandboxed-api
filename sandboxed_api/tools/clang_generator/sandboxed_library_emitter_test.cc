@@ -187,11 +187,11 @@ TEST_F(SandboxedLibraryEmitterTest,
          struct HeaderOnlyResult {
            int code;
          };
-         extern "C" HeaderOnlyResult thunked_local(int raw);
+         extern "C" HeaderOnlyResult thunked_local(int* raw);
          extern "C" int skipped_local(int* raw);
        )cc"},
       {"sys_inc/sys_lib.h", R"cc(
-         extern "C" void sys_free(int handle);
+         extern "C" void sys_free(void* ptr);
          extern "C" int skipped_sys(int* raw);
        )cc"},
       {"annotations.cc", R"cc(
@@ -200,17 +200,17 @@ TEST_F(SandboxedLibraryEmitterTest,
 
          [[clang::annotate("sandbox", "sandboxee_thunk", "thunked_local")]]
          HeaderOnlyResult thunked_local_sandbox(int x) {
-           return thunked_local(x);
+           return thunked_local(&x);
          }
 
-         [[clang::annotate("sandbox", "host_thunk", "thunked_local")]]
-         HeaderOnlyResult thunked_local_host(int raw) {
-           return thunked_local_sandbox(raw);
+         [[clang::annotate("sandbox", "host_thunk", "::thunked_local")]]
+         HeaderOnlyResult thunked_local_host(int* raw) {
+           return thunked_local_sandbox(raw != nullptr ? *raw : 0);
          }
 
          [[clang::annotate("sandbox", "host_thunk", "sys_free")]]
-         void sys_free_host(int handle) {
-           (void)handle;
+         void sys_free_host(void* ptr) {
+           (void)ptr;
          }
        )cc"},
   };
@@ -227,7 +227,7 @@ TEST_F(SandboxedLibraryEmitterTest,
 
   EXPECT_THAT(host_src,
               HasSubstr("extern \"C\" HeaderOnlyResult thunked_local("));
-  EXPECT_THAT(host_src, HasSubstr("extern \"C\" void sys_free(int handle)"));
+  EXPECT_THAT(host_src, HasSubstr("extern \"C\" void sys_free(void* ptr)"));
   EXPECT_THAT(sandboxee_src, HasSubstr("sapi_wrapper_thunked_local_sandbox("));
   EXPECT_THAT(host_src, Not(HasSubstr("skipped_local")));
   EXPECT_THAT(host_src, Not(HasSubstr("skipped_sys")));
@@ -288,7 +288,8 @@ TEST_F(SandboxedLibraryEmitterTest,
   SandboxedLibraryEmitter emitter;
   const absl::flat_hash_map<std::string, std::string> vfs = {
       {"lib.h", R"cc(
-         extern "C" int target_fn(int raw);
+         extern "C" int target_fn(int* raw);
+         int target_fn(double* unrelated_global_overload_ptr);
          namespace other {
          int target_fn(int* unrelated_unannotated_ptr);
          }  // namespace other
@@ -297,8 +298,8 @@ TEST_F(SandboxedLibraryEmitterTest,
 #include "lib.h"
 
          [[clang::annotate("sandbox", "host_thunk", "target_fn")]]
-         int target_fn_host(int raw) {
-           return raw;
+         int target_fn_host(int* raw) {
+           return raw != nullptr ? *raw : 0;
          }
        )cc"},
   };
@@ -312,8 +313,58 @@ TEST_F(SandboxedLibraryEmitterTest,
   SAPI_ASSERT_OK_AND_ASSIGN(std::string host_src, emitter.EmitHostSrc(options));
 
   EXPECT_THAT(host_src, HasSubstr("extern \"C\" int target_fn("));
+  EXPECT_THAT(host_src, Not(HasSubstr("unrelated_global_overload_ptr")));
   EXPECT_THAT(host_src, Not(HasSubstr("unrelated_unannotated_ptr")));
   EXPECT_THAT(host_src, Not(HasSubstr("other::target_fn")));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       SkipsNonTemplateDeductionGuidesInIncludedHeadersAndInputFiles) {
+  GeneratorOptions options;
+  options.name = "MyLib";
+  options.out_file = "my_lib.sapi.h";
+  options.sandboxed_library_gen = true;
+  options.limit_scan_depth = true;
+  options.in_files = {"annotations.cc"};
+  options.library_headers = {"lib.h"};
+
+  // Non-template C++ deduction guides are `CXXDeductionGuideDecl` (a
+  // `FunctionDecl` subclass that is neither a class member nor templated) and
+  // cannot be mangled by `ASTNameGenerator`.
+  SandboxedLibraryEmitter emitter;
+  const absl::flat_hash_map<std::string, std::string> vfs = {
+      {"lib.h", R"cc(
+         template <typename T>
+         struct HeaderBox {
+           HeaderBox(T);
+         };
+         HeaderBox(int) -> HeaderBox<int>;
+         extern "C" int target_fn(int* raw);
+       )cc"},
+      {"annotations.cc", R"cc(
+#include "lib.h"
+
+         template <typename T>
+         struct InputBox {
+           InputBox(T);
+         };
+         InputBox(int) -> InputBox<int>;
+
+         [[clang::annotate("sandbox", "host_thunk", "target_fn")]]
+         int target_fn_host(int* raw) {
+           return raw != nullptr ? *raw : 0;
+         }
+       )cc"},
+  };
+
+  ASSERT_THAT(
+      RunClangTool({"tool", "-fsyntax-only", "-xc++", "--std=c++20", "-I.",
+                    "-Wno-error", "annotations.cc"},
+                   vfs, std::make_unique<GeneratorAction>(&emitter, &options)),
+      IsOk());
+  ASSERT_THAT(emitter.PostParseAllFiles(), IsOk());
+  SAPI_ASSERT_OK_AND_ASSIGN(std::string host_src, emitter.EmitHostSrc(options));
+  EXPECT_THAT(host_src, HasSubstr("extern \"C\" int target_fn("));
 }
 
 TEST_F(SandboxedLibraryEmitterTest, StdStringPointerSupport) {
@@ -2606,6 +2657,415 @@ TEST_F(SandboxedLibraryEmitterTest,
                 }
               )cc"),
               IsOk());
+}
+
+struct GeneratedLibraryOutputs {
+  std::string host_src;
+  std::string sandboxee_src;
+  std::string sandboxee_hdr;
+  std::string sandboxee_main;
+};
+
+absl::StatusOr<GeneratedLibraryOutputs> EmitLibraryAcrossTranslationUnits(
+    absl::string_view header_code, absl::string_view annotations_code) {
+  GeneratorOptions options;
+  options.name = "MyLib";
+  options.out_file = "my_lib.sapi.h";
+  options.sandboxed_library_gen = true;
+  options.in_files = {"annotations.cc", "lib.h"};
+  SandboxedLibraryEmitter emitter;
+  const absl::flat_hash_map<std::string, std::string> vfs = {
+      {"lib.h", std::string(header_code)},
+      {"annotations.cc", std::string(annotations_code)},
+  };
+  // All sandbox annotations must be in the first input file.
+  for (const std::string& tu : {"annotations.cc", "lib.h"}) {
+    ABSL_RETURN_IF_ERROR(RunClangTool(
+        {"tool", "-fsyntax-only", "-xc++", "--std=c++20", "-I.", "-Wno-error",
+         tu},
+        vfs, std::make_unique<GeneratorAction>(&emitter, &options)));
+  }
+  ABSL_RETURN_IF_ERROR(emitter.PostParseAllFiles());
+  GeneratedLibraryOutputs outputs;
+  ABSL_ASSIGN_OR_RETURN(outputs.host_src, emitter.EmitHostSrc(options));
+  ABSL_ASSIGN_OR_RETURN(outputs.sandboxee_src,
+                        emitter.EmitSandboxeeSrc(options));
+  ABSL_ASSIGN_OR_RETURN(outputs.sandboxee_hdr,
+                        emitter.EmitSandboxeeHdr(options));
+  ABSL_ASSIGN_OR_RETURN(outputs.sandboxee_main,
+                        emitter.EmitSandboxeeMain(options));
+  return outputs;
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       SkipsInternalLinkageAndHeaderDefinedHelpersWithoutSandboxFuncs) {
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const auto generated, EmitHostAndSandboxeeSrc(R"cc(
+        extern "C" int exported_api(int* out
+                                    [[clang::annotate("sandbox", "out_ptr")]]);
+
+        static int static_c_helper(int* unannotated_ptr) { return *unannotated_ptr; }
+
+        static int static_forward_helper(int* unannotated_ptr);
+
+        namespace {
+        int anon_ns_helper(void* raw_ctx, int (*raw_cb)(void*)) {
+          return raw_cb(raw_ctx);
+        }
+        }  // namespace
+
+        extern "C" inline int inline_c_helper(int* unannotated_ptr) {
+          return *unannotated_ptr + 1;
+        }
+
+        inline int inline_redecl_helper(int* unannotated_ptr);
+        int inline_redecl_helper(int* unannotated_ptr);
+      )cc"));
+
+  EXPECT_THAT(generated.first, HasSubstr("exported_api("));
+  EXPECT_THAT(generated.second, HasSubstr("sapi_wrapper_exported_api("));
+  for (absl::string_view skipped : {
+           "static_c_helper",
+           "static_forward_helper",
+           "anon_ns_helper",
+           "inline_c_helper",
+           "inline_redecl_helper",
+       }) {
+    EXPECT_THAT(generated.first, Not(HasSubstr(skipped)));
+    EXPECT_THAT(generated.second, Not(HasSubstr(skipped)));
+  }
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsExternalNonInlineDefinitionInAnnotationFile) {
+  // Forgetting `SANDBOX_HOST_THUNK` / `SANDBOX_SANDBOXEE_THUNK` or defining a
+  // non-`static` helper in the annotation file must fail instead of silently
+  // dropping the function (even when the signature has no pointer parameters).
+  EXPECT_THAT(EmitHostAndSandboxeeSrc(R"cc(
+                extern "C" int forgotten_thunk(int x) {
+                  return x + 1;
+                }
+              )cc"),
+              StatusIs(absl::StatusCode::kUnknown,
+                       HasSubstr("Tool invocation failed")));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       SkipsUnannotatedNonInlineDefinitionInIncludedHeader) {
+  constexpr absl::string_view kHeader = R"cc(
+    extern "C" int exported_api(int x);
+    extern "C" int header_defined_helper(int* unannotated_ptr) {
+      return *unannotated_ptr + 2;
+    }
+  )cc";
+  constexpr absl::string_view kAnnotations = R"cc(
+#include "lib.h"
+    extern "C" int exported_api(int x);
+  )cc";
+
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const auto outputs,
+      EmitLibraryAcrossTranslationUnits(kHeader, kAnnotations));
+  EXPECT_THAT(outputs.host_src, HasSubstr("exported_api("));
+  EXPECT_THAT(outputs.host_src, Not(HasSubstr("header_defined_helper")));
+  EXPECT_THAT(outputs.sandboxee_src, Not(HasSubstr("header_defined_helper")));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsAnnotatedNonInlineDefinitionInIncludedHeader) {
+  constexpr absl::string_view kHeader = R"cc(
+    extern "C" int header_defined_helper(int* ptr) {
+      return *ptr;
+    }
+  )cc";
+  constexpr absl::string_view kAnnotations = R"cc(
+#include "lib.h"
+    extern "C" int header_defined_helper(
+        int* ptr [[clang::annotate("sandbox", "in_ptr")]]);
+  )cc";
+
+  EXPECT_THAT(EmitLibraryAcrossTranslationUnits(kHeader, kAnnotations),
+              StatusIs(absl::StatusCode::kUnknown,
+                       HasSubstr("Tool invocation failed")));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       PreservesInternalLinkageHostAndSandboxeeThunks) {
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const auto generated, EmitHostAndSandboxeeSrc(R"cc(
+        struct RawUnion {
+          union {
+            int* a;
+            char* b;
+          } u;
+        };
+
+        extern "C" int process_union(RawUnion* raw);
+
+        namespace {
+        [[clang::annotate("sandbox", "sandboxee_thunk", "process_union")]]
+        int process_union_sandbox(int x) {
+          return x + 1;
+        }
+
+        [[clang::annotate("sandbox", "host_thunk", "process_union")]]
+        int process_union_host(RawUnion* raw) {
+          return raw != nullptr ? process_union_sandbox(1) : 0;
+        }
+        }  // namespace
+      )cc"));
+
+  EXPECT_THAT(generated.first,
+              HasSubstr("extern \"C\" int process_union(RawUnion* raw)"));
+  EXPECT_THAT(generated.first, HasSubstr("process_union_sandbox(1)"));
+  EXPECT_THAT(generated.second,
+              HasSubstr("extern \"C\" int process_union_sandbox(int x)"));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       HostThunkAllowsUnannotatedParamsReturnAndExcessArgsAcrossTus) {
+  constexpr absl::string_view kHeader = R"cc(
+#ifndef MY_LIB_H_
+#define MY_LIB_H_
+    struct RawPacket {
+      int tag;
+      union {
+        int* ints;
+        char* bytes;
+      } payload;
+    };
+
+    extern "C" RawPacket* complex_c_api(RawPacket* pkt, int (*raw_cb)(void*),
+                                        void* ctx, int a0, int a1, int a2,
+                                        int a3, int a4, int a5, int a6, int a7,
+                                        int a8, int a9, int a10, int a11,
+                                        int a12, int a13, int a14, int a15,
+                                        int a16);
+#endif
+  )cc";
+  constexpr absl::string_view kAnnotations = R"cc(
+#include "lib.h"
+
+    [[clang::annotate("sandbox", "sandboxee_thunk", "complex_c_api")]]
+    int complex_c_api_sandbox(int tag) {
+      return tag + 1;
+    }
+
+    [[clang::annotate("sandbox", "host_thunk", "complex_c_api")]]
+    RawPacket* complex_c_api_host(RawPacket* pkt, int (*raw_cb)(void*),
+                                  void* ctx, int a0, int a1, int a2, int a3,
+                                  int a4, int a5, int a6, int a7, int a8,
+                                  int a9, int a10, int a11, int a12, int a13,
+                                  int a14, int a15, int a16) {
+      if (pkt != nullptr) {
+        pkt->tag = complex_c_api_sandbox(pkt->tag + a0 + a16);
+      }
+      return pkt;
+    }
+  )cc";
+
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      GeneratedLibraryOutputs outputs,
+      EmitLibraryAcrossTranslationUnits(kHeader, kAnnotations));
+  EXPECT_THAT(outputs.host_src,
+              HasSubstr("extern \"C\" RawPacket* complex_c_api("));
+  EXPECT_THAT(outputs.host_src, HasSubstr("complex_c_api_sandbox("));
+  EXPECT_THAT(outputs.sandboxee_hdr,
+              HasSubstr("sapi_wrapper_complex_c_api_sandbox("));
+  EXPECT_THAT(outputs.sandboxee_hdr,
+              Not(HasSubstr("sapi_wrapper_complex_c_api(")));
+  EXPECT_THAT(outputs.sandboxee_src, HasSubstr("int (*raw_cb)(void*)"));
+  EXPECT_THAT(outputs.sandboxee_src,
+              HasSubstr("extern \"C\" int complex_c_api_sandbox(int tag)"));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       HostOnlyThunkSkipsSandboxeeWrapperGeneration) {
+  constexpr absl::string_view kHeader = R"cc(
+    extern "C" void custom_free(void* ptr);
+  )cc";
+  constexpr absl::string_view kAnnotations = R"cc(
+#include "lib.h"
+
+    [[clang::annotate("sandbox", "host_thunk", "custom_free")]]
+    void custom_free_host(void* ptr) {
+      (void)ptr;
+    }
+  )cc";
+
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      GeneratedLibraryOutputs outputs,
+      EmitLibraryAcrossTranslationUnits(kHeader, kAnnotations));
+  EXPECT_THAT(outputs.host_src,
+              HasSubstr("extern \"C\" void custom_free(void* ptr)"));
+  EXPECT_THAT(outputs.sandboxee_hdr,
+              Not(HasSubstr("sapi_wrapper_custom_free")));
+  EXPECT_THAT(outputs.sandboxee_src, Not(HasSubstr("custom_free")));
+  EXPECT_THAT(outputs.sandboxee_main, Not(HasSubstr("custom_free")));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsConflictingHostOrSandboxeeThunksTargetingSameFunction) {
+  EXPECT_THAT(EmitHostAndSandboxeeSrc(R"cc(
+                extern "C" int target_fn(int x);
+                [[clang::annotate("sandbox", "host_thunk", "target_fn")]]
+                int target_fn_host_a(int x) {
+                  return x + 1;
+                }
+                [[clang::annotate("sandbox", "host_thunk", "target_fn")]]
+                int target_fn_host_b(int x) {
+                  return x + 2;
+                }
+              )cc"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Function target_fn has conflicting "
+                                 "SANDBOX_HOST_THUNK definitions")));
+
+  EXPECT_THAT(EmitHostAndSandboxeeSrc(R"cc(
+                extern "C" int target_fn(int x);
+                [[clang::annotate("sandbox", "sandboxee_thunk", "target_fn")]]
+                int target_fn_sb_a(int x) {
+                  return x + 1;
+                }
+                [[clang::annotate("sandbox", "sandboxee_thunk", "target_fn")]]
+                int target_fn_sb_b(int x) {
+                  return x + 2;
+                }
+              )cc"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("Function target_fn has conflicting "
+                                 "SANDBOX_SANDBOXEE_THUNK definitions")));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsUnannotatedPointerParamWithoutHostThunkSingleTu) {
+  EXPECT_THAT(EmitHostAndSandboxeeSrc(R"cc(
+                extern "C" int unthunked_api(int* raw_ptr);
+              )cc"),
+              Not(IsOk()));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsUnannotatedPointerParamWithoutHostThunkAcrossTranslationUnits) {
+  constexpr absl::string_view kHeader = R"cc(
+    extern "C" int unthunked_api(int* raw_ptr);
+    extern "C" int thunked_api(void* opaque);
+  )cc";
+  constexpr absl::string_view kAnnotations = R"cc(
+    [[clang::annotate("sandbox", "host_thunk", "thunked_api")]]
+    int thunked_api_host(void* opaque) {
+      return opaque != nullptr ? 1 : 0;
+    }
+  )cc";
+
+  EXPECT_THAT(EmitLibraryAcrossTranslationUnits(kHeader, kAnnotations),
+              Not(IsOk()));
+  // The host thunk covers `thunked_api`, so only `unthunked_api` fails.
+  EXPECT_THAT(
+      EmitLibraryAcrossTranslationUnits(
+          "extern \"C\" int thunked_api(void* opaque);\n", kAnnotations),
+      IsOk());
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsUnannotatedTargetWithOnlySandboxeeThunk) {
+  constexpr absl::string_view kHeader = R"cc(
+    extern "C" int half_thunked(int* raw_ptr);
+  )cc";
+  constexpr absl::string_view kAnnotations = R"cc(
+    [[clang::annotate("sandbox", "sandboxee_thunk", "half_thunked")]]
+    int half_thunked_sandbox(int x) {
+      return x;
+    }
+  )cc";
+
+  EXPECT_THAT(EmitLibraryAcrossTranslationUnits(kHeader, kAnnotations),
+              Not(IsOk()));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsUnannotatedPointerParamOnSandboxeeThunk) {
+  constexpr absl::string_view kHeader = R"cc(
+    extern "C" int target_fn(void* raw);
+  )cc";
+  constexpr absl::string_view kAnnotations = R"cc(
+#include "lib.h"
+
+    [[clang::annotate("sandbox", "sandboxee_thunk", "target_fn")]]
+    int target_fn_sandbox(int* unannotated_thunk_param) {
+      return *unannotated_thunk_param;
+    }
+
+    [[clang::annotate("sandbox", "host_thunk", "target_fn")]]
+    int target_fn_host(void* raw) {
+      return raw != nullptr ? 1 : 0;
+    }
+  )cc";
+
+  EXPECT_THAT(EmitLibraryAcrossTranslationUnits(kHeader, kAnnotations),
+              Not(IsOk()));
+}
+
+TEST_F(SandboxedLibraryEmitterTest, RejectsHostThunkForMissingTargetFunction) {
+  EXPECT_THAT(
+      EmitHostAndSandboxeeSrc(R"cc(
+        [[clang::annotate("sandbox", "host_thunk", "nonexistent_fn")]]
+        void missing_host() {}
+      )cc"),
+      StatusIs(absl::StatusCode::kNotFound,
+               HasSubstr("Function nonexistent_fn is not found, but has a host "
+                         "thunk.")));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsSameNamedNamespacedCppFunctionAlongsideHostThunk) {
+  constexpr absl::string_view kAnnotations = R"cc(
+    [[clang::annotate("sandbox", "host_thunk", "target_fn")]]
+    int target_fn_host(int* raw) {
+      return raw != nullptr ? *raw : 0;
+    }
+  )cc";
+  // A C host thunk on `extern "C" target_fn` must not relax annotation checks
+  // on a same-named C++ function in another namespace (parameter or return).
+  EXPECT_THAT(
+      EmitLibraryAcrossTranslationUnits(R"cc(
+                                          extern "C" int target_fn(int* raw);
+                                          namespace other {
+                                          int target_fn(int* unannotated_ptr);
+                                          }  // namespace other
+                                        )cc",
+                                        kAnnotations),
+      Not(IsOk()));
+  constexpr absl::string_view kReturnHeader = R"cc(
+    extern "C" int target_fn(int* raw);
+    struct RawResult {
+      int* ptr;
+    };
+    namespace other {
+    RawResult target_fn();
+    }  // namespace other
+  )cc";
+  EXPECT_THAT(EmitLibraryAcrossTranslationUnits(kReturnHeader, kAnnotations),
+              Not(IsOk()));
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       RejectsSameNamedGlobalCppOverloadAlongsideHostThunk) {
+  constexpr absl::string_view kAnnotations = R"cc(
+    [[clang::annotate("sandbox", "host_thunk", "target_fn")]]
+    int target_fn_host(int* raw) {
+      return raw != nullptr ? *raw : 0;
+    }
+  )cc";
+  // A global-scope C++ overload shares the qualified name `target_fn` but has a
+  // mangled linkage name, so it must not match the C host thunk.
+  EXPECT_THAT(
+      EmitLibraryAcrossTranslationUnits(R"cc(
+                                          extern "C" int target_fn(int* raw);
+                                          int target_fn(double* unannotated_overload);
+                                        )cc",
+                                        kAnnotations),
+      Not(IsOk()));
 }
 
 }  // namespace

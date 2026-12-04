@@ -22,6 +22,7 @@
 #include <variant>
 
 #include "absl/functional/overload.h"
+#include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/strings/ascii.h"
@@ -834,11 +835,30 @@ absl::Status LinkAliasParamToCallbackParam(Function& func) {
 
 absl::Status ValidateAndLinkLibraryIR(Library& library) {
   for (auto& func : library.functions) {
+    const bool has_host_thunk = func.host_thunk.has_value();
+    // Placeholder `VoidParam` entries are only valid on host-thunked functions.
+    // Reject any stray placeholder so unannotated parameters or return values
+    // can never reach codegen without an attached host thunk.
+    if (!has_host_thunk) {
+      for (const Parameter& param : func.parameters) {
+        if (param.Is<VoidParam>()) {
+          return absl::InternalError(absl::Substitute(
+              "Function $0 parameter $1 has a placeholder VoidParam without a "
+              "SANDBOX_HOST_THUNK.",
+              func.name, param.name));
+        }
+      }
+      if (func.return_value && func.return_value->Is<VoidParam>()) {
+        return absl::InternalError(absl::Substitute(
+            "Function $0 return value has a placeholder VoidParam without a "
+            "SANDBOX_HOST_THUNK.",
+            func.name));
+      }
+    }
     const size_t rpc_args = CountLoweredRpcArgs(func);
-    // The emitters generate no sandboxee wrapper (and thus no RPC) for a
-    // function with a sandboxee thunk, so its arguments never go through
-    // FuncCall. A host thunk alone keeps the generated sandboxee wrapper.
-    if (!func.sandboxee_thunk.has_value() &&
+    // The emitters generate no default RPC wrapper for a function with a host
+    // or sandboxee thunk, so its arguments never go through `FuncCall`.
+    if (!has_host_thunk && !func.sandboxee_thunk.has_value() &&
         rpc_args > ::sapi::FuncCall::kArgsMax) {
       return absl::InvalidArgumentError(
           absl::Substitute("Function $0 lowers to $1 RPC arguments, exceeding "
@@ -846,11 +866,30 @@ absl::Status ValidateAndLinkLibraryIR(Library& library) {
                            func.name, rpc_args, ::sapi::FuncCall::kArgsMax));
     }
     ABSL_RETURN_IF_ERROR(LinkAliasParamToCallbackParam(func));
+    // Still validate any non-placeholder parameters/return values on
+    // host-thunked targets so stale or malformed target annotations are not
+    // silently ignored.
+    bool has_ignored_host_thunk_annotations = false;
     for (auto& param : func.parameters) {
+      if (param.Is<VoidParam>()) {
+        continue;
+      }
       ABSL_RETURN_IF_ERROR(ValidateAndLinkParameter(func, param));
+      if (has_host_thunk && !param.Is<ScalarParam>()) {
+        has_ignored_host_thunk_annotations = true;
+      }
     }
-    if (func.return_value) {
+    if (func.return_value && !func.return_value->Is<VoidParam>()) {
       ABSL_RETURN_IF_ERROR(ValidateAndLinkParameter(func, *func.return_value));
+      if (has_host_thunk && !func.return_value->Is<ScalarParam>()) {
+        has_ignored_host_thunk_annotations = true;
+      }
+    }
+    if (has_ignored_host_thunk_annotations) {
+      LOG(WARNING)
+          << "Function " << func.name
+          << " has a SANDBOX_HOST_THUNK; parameter/return annotations on the "
+             "target declaration are not used by generated wrappers.";
     }
   }
 
