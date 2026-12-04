@@ -4583,13 +4583,19 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
             }
             if (UsesCStringEmission(param, buf)) {
               if (buf.direction == PointerDir::kIn) {
-                absl::StrAppend(
-                    &pre_call,
-                    absl::Substitute("  sapi::v::ConstCStr sapi_tmp_$0($0);\n",
-                                     param.name));
-                absl::StrAppend(
+                // Guard `ConstCStr` construction against null pointers because
+                // its constructor calls `strlen()` unconditionally.
+                absl::SubstituteAndAppend(&pre_call,
+                                          "  std::optional<sapi::v::ConstCStr> "
+                                          "sapi_tmp_$0;\n"
+                                          "  if ($0 != nullptr) {\n"
+                                          "    sapi_tmp_$0.emplace($0);\n"
+                                          "  }\n",
+                                          param.name);
+                absl::SubstituteAndAppend(
                     &call_args,
-                    absl::Substitute("sapi_tmp_$0.PtrBefore()", param.name));
+                    "sapi_tmp_$0 ? sapi_tmp_$0->PtrBefore() : nullptr",
+                    param.name);
               } else if (buf.direction == PointerDir::kOut &&
                          std::holds_alternative<ir::lifetime::SandboxGlobal>(
                              buf.lifetime)) {
@@ -4675,10 +4681,12 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
                            buf.bounds)) {
               // Single unannotated struct pointers (`Singleton`) use
               // `sapi::v::Struct<T>`, which owns a stack-allocated `T`
-              // value (`sapi_tmp_<param>.data()`) initialized from
-              // `*<param>` (or `{}` when `<param> == nullptr` or
-              // `zero_fill_out` holds) and writes back
-              // `*<param> = sapi_tmp_<param>.data()` on `kOut`/`kInOut`.
+              // value (`sapi_tmp_<param>.data()`). On `kOut`, value-initialize
+              // with `(T){}` instead of reading `*<param>` so callers passing
+              // an uninitialized output struct do not copy indeterminate bytes;
+              // on `kIn`/`kInOut`, copy `*<param>` when non-null. On
+              // `kOut`/`kInOut`, post-call writes back
+              // `*<param> = sapi_tmp_<param>.data()`.
               //
               // All explicitly sized or retained struct buffers
               // (`ElemCount`, `ByteCount`, `SizedByBinding`,
@@ -4689,10 +4697,11 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
               // both overflow-safe and well-defined in C++.
               std::string struct_type =
                   param.type.unqualified_pointee_type_name();
+              const bool is_out = param.direction() == PointerDir::kOut;
               absl::StrAppend(
                   &pre_call,
                   absl::Substitute(
-                      zero_fill_out
+                      is_out
                           ? "  sapi::v::Struct<$0> sapi_tmp_$1(($0){});\n"
                           : "  sapi::v::Struct<$0> sapi_tmp_$1($1 != nullptr ? "
                             "*$1 : ($0){});\n",
@@ -5176,6 +5185,9 @@ absl::flat_hash_set<std::string> GatherHostIncludes(
                     }
                     cur = inner_buf->pointee.get();
                   }
+                } else if (UsesCStringEmission(param, buf) &&
+                           buf.direction == PointerDir::kIn) {
+                  host_includes.insert("<optional>");
                 } else if (buf.context_bound.copy_from_and_bind.has_value() &&
                            std::holds_alternative<ir::bounds::NullTerminated>(
                                buf.bounds)) {
@@ -5566,15 +5578,24 @@ absl::StatusOr<std::string> EmitHostSrc(
                   const auto* host_buf = host_param != nullptr
                                              ? host_param->As<ir::BufferParam>()
                                              : nullptr;
-                  std::string expected_remote =
-                      (host_buf != nullptr &&
-                       host_buf->context_bound.retain_and_bind.has_value())
-                          ? absl::Substitute("sapi_tmp_$0.GetRemoteValue()",
-                                             alias->host_param_name)
-                          : absl::Substitute(
-                                "reinterpret_cast<uintptr_t>(sapi_tmp_$0."
-                                "GetRemote())",
-                                alias->host_param_name);
+                  std::string expected_remote;
+                  if (host_buf != nullptr &&
+                      host_buf->context_bound.retain_and_bind.has_value()) {
+                    expected_remote = absl::Substitute(
+                        "sapi_tmp_$0.GetRemoteValue()", alias->host_param_name);
+                  } else if (host_buf != nullptr &&
+                             UsesCStringEmission(*host_param, *host_buf) &&
+                             host_buf->direction == PointerDir::kIn) {
+                    expected_remote = absl::Substitute(
+                        "reinterpret_cast<uintptr_t>(sapi_tmp_$0 ? "
+                        "sapi_tmp_$0->GetRemote() : nullptr)",
+                        alias->host_param_name);
+                  } else {
+                    expected_remote = absl::Substitute(
+                        "reinterpret_cast<uintptr_t>(sapi_tmp_$0."
+                        "GetRemote())",
+                        alias->host_param_name);
+                  }
                   // Validation lets a byte-like return pointer alias a `void*`
                   // or another byte-like buffer (`IsCompatibleAliasPointee` in
                   // ir.cc). C++ does not convert these pointer types

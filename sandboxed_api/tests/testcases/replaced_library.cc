@@ -140,6 +140,10 @@ PrimitiveStruct* mylib_struct_returning_alias(PrimitiveStruct* s, int value) {
   return static_cast<PrimitiveStruct*>(memset(s, value, sizeof(*s)));
 }
 
+const char* mylib_c_str_returning_alias(const char* str, bool return_self) {
+  return return_self ? str : nullptr;
+}
+
 double mylib_in_prim_struct_pointer(const PrimitiveStruct* p) {
   return p->i8 + p->i16 + p->i32 + p->sz + p->f32 + p->f64 +
          (p->u_is_int ? p->u.i32 : p->u.f64) + p->non_trailing_array[0] +

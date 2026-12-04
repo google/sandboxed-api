@@ -148,6 +148,11 @@ TEST(Test, InOutparamGlobalConstCStr) {
 TEST(Test, MultipleInOutparamGlobalConstCStr) {
   const char* out = nullptr;
   const char* out2 = nullptr;
+  // Null input C-string must not dereference or crash in the host shim.
+  mylib_get_in_outparam_c_str(nullptr, &out, &out2);
+  EXPECT_EQ(out, nullptr);
+  EXPECT_EQ(out2, nullptr);
+
   mylib_get_in_outparam_c_str("odd", &out, &out2);
   EXPECT_EQ(std::strcmp(out, "even"), 0);
   EXPECT_EQ(std::strcmp(out2, "flipped_to_even"), 0);
@@ -178,6 +183,14 @@ TEST(Test, AliasOutparamStruct) {
 
   PrimitiveStruct* ret2 = mylib_struct_returning_alias(&s, -1);
   EXPECT_EQ(ret2, nullptr);
+}
+
+TEST(Test, AliasInputConstCStr) {
+  const char* input = "hello";
+  EXPECT_EQ(mylib_c_str_returning_alias(input, /*return_self=*/true), input);
+  EXPECT_EQ(mylib_c_str_returning_alias(input, /*return_self=*/false), nullptr);
+  EXPECT_EQ(mylib_c_str_returning_alias(nullptr, /*return_self=*/true),
+            nullptr);
 }
 
 TEST(Test, InPrimStructPointer) {

@@ -65,6 +65,9 @@ char* mylib_fill_outbuffer_returning_alias(char* dst, int value, size_t size);
 // The return value is not always an alias of `s` (it could be null).
 PrimitiveStruct* mylib_struct_returning_alias(PrimitiveStruct* s, int value);
 
+// Returns `str` when `return_self` is true, otherwise returns nullptr.
+const char* mylib_c_str_returning_alias(const char* str, bool return_self);
+
 double mylib_in_prim_struct_pointer(const PrimitiveStruct* p);
 void mylib_out_prim_struct_pointer(PrimitiveStruct* p);
 void mylib_inout_prim_struct_pointer(PrimitiveStruct* p);

@@ -3526,5 +3526,88 @@ TEST(EmitHostSrcTest, AliasHostPtrReturnVerifiesRemoteIdentity) {
           HasSubstr("return sapi_ret_arg.GetValue() ? dst : nullptr;")));
 }
 
+TEST(EmitHostSrcTest, NullTerminatedInputCStringIsNullGuardedWithOptional) {
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "log_name",
+      .parameters =
+          {
+              BufferArg("name", ScalarType("const char"), PointerDir::kIn,
+                        ir::bounds::NullTerminated{}),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(HasSubstr("#include <optional>"),
+            HasSubstr("std::optional<sapi::v::ConstCStr> sapi_tmp_name;"),
+            HasSubstr("if (name != nullptr) {"),
+            HasSubstr("sapi_tmp_name.emplace(name);"),
+            HasSubstr("sapi_tmp_name ? sapi_tmp_name->PtrBefore() : nullptr"),
+            Not(HasSubstr("sapi::v::ConstCStr sapi_tmp_name(name);"))));
+}
+
+TEST(EmitHostSrcTest, AliasHostPtrReturnWorksWithOptionalConstCStr) {
+  ir::Parameter ret{
+      .name = "sapi_ret_arg",
+      .type = PointerTo(ScalarType("const char")),
+      .is_return_value = true,
+      .payload =
+          ir::BufferParam{
+              .direction = PointerDir::kOut,
+              .bounds = ir::bounds::Singleton{},
+              .lifetime = ir::lifetime::AliasHostPtr{.host_param_name = "s"},
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "identity_cstr",
+      .return_value = std::move(ret),
+      .parameters =
+          {
+              BufferArg("s", ScalarType("const char"), PointerDir::kIn,
+                        ir::bounds::NullTerminated{}),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          ContainsRegex(
+              R"(reinterpret_cast<uintptr_t>\(\s*sapi_tmp_s \? sapi_tmp_s->GetRemote\(\)\s*: nullptr\))"),
+          Not(HasSubstr("sapi_tmp_s.GetRemote()")),
+          HasSubstr("return sapi_ret_arg.GetValue() ? s : nullptr;")));
+}
+
+TEST(EmitHostSrcTest, OutSingletonPlainStructValueInitializesWithoutReading) {
+  ir::TypeInfo plain_struct{.kind = ir::TypeKind::kStruct,
+                            .canonical_name = "PlainRecord"};
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "fill_records",
+      .parameters =
+          {
+              BufferArg("out_rec", plain_struct, PointerDir::kOut,
+                        ir::bounds::Singleton{}),
+              BufferArg("in_rec", plain_struct, PointerDir::kIn,
+                        ir::bounds::Singleton{}),
+              BufferArg("inout_rec", plain_struct, PointerDir::kInOut,
+                        ir::bounds::Singleton{}),
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          HasSubstr("sapi::v::Struct<PlainRecord> sapi_tmp_out_rec("
+                    "(PlainRecord){});"),
+          Not(HasSubstr("out_rec != nullptr ? *out_rec")),
+          HasSubstr(
+              "out_rec == nullptr ? nullptr : sapi_tmp_out_rec.PtrAfter()"),
+          Not(HasSubstr("sapi_tmp_out_rec.PtrBoth()")),
+          Not(HasSubstr("memset(static_cast<void*>(sapi_tmp_out_rec")),
+          ContainsRegex(
+              R"(sapi::v::Struct<PlainRecord> sapi_tmp_in_rec\(\s*in_rec != nullptr \? \*in_rec : \(PlainRecord\)\{\}\);)"),
+          ContainsRegex(
+              R"(sapi::v::Struct<PlainRecord> sapi_tmp_inout_rec\(\s*inout_rec != nullptr \? \*inout_rec : \(PlainRecord\)\{\}\);)")));
+}
+
 }  // namespace
 }  // namespace sapi

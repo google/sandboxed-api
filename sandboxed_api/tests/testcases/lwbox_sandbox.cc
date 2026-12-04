@@ -69,6 +69,11 @@ SANDBOX_ALIAS_PTR(s)
 PrimitiveStruct* mylib_struct_returning_alias(
     PrimitiveStruct* s SANDBOX_OUT_PTR, int value);
 
+// Returns `str` when `return_self` is true, otherwise returns nullptr.
+SANDBOX_ALIAS_PTR(str)
+const char* mylib_c_str_returning_alias(
+    const char* str SANDBOX_IN_PTR SANDBOX_NULL_TERMINATED, bool return_self);
+
 double mylib_in_prim_struct_pointer(const PrimitiveStruct* p SANDBOX_IN_PTR);
 
 void mylib_out_prim_struct_pointer(PrimitiveStruct* p SANDBOX_OUT_PTR);
