@@ -79,6 +79,12 @@ class FrontendActionTest : public ::testing::Test {
   absl::flat_hash_map<std::string, std::string> file_contents_;
 };
 
+// Replaces newlines with spaces, collapses consecutive runs of whitespace, and
+// strips spaces immediately after `(` so wrapped and unwrapped calls match
+// identically. Note: This is not syntax-aware and will replace characters
+// within strings as well.
+std::string CollapseWhitespace(absl::string_view code);
+
 // Flattens a vector of C++ code snippets into one line and removes consecutive
 // runs of whitespace. This makes it easier to compare code snippets for
 // testing. Note: This is not syntax-aware and will replace characters within

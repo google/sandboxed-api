@@ -38,6 +38,7 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "sandboxed_api/tools/clang_generator/annotations.h"
+#include "sandboxed_api/tools/clang_generator/frontend_action_test_util.h"
 #include "sandboxed_api/tools/clang_generator/generator.h"
 #include "sandboxed_api/tools/clang_generator/ir.h"
 
@@ -1305,14 +1306,13 @@ TEST(EmitHostSrcTest,
   absl::StatusOr<std::string> src = HostSrc(std::move(invoker));
   ASSERT_THAT(src, IsOk());
   EXPECT_THAT(
-      *src,
+      CollapseWhitespace(*src),
       AllOf(HasSubstr("sapi_bind_thunk_adder(uintptr_t sapi_sandboxee_fn)"),
-            HasSubstr("HostCallbackRegistry::Instance()->LookUpTrampoline(\n"
-                      "              *sandbox, \"adder\", sapi_sandboxee_fn)"),
+            HasSubstr("HostCallbackRegistry::Instance()->LookUpTrampoline("
+                      "*sandbox, \"adder\", sapi_sandboxee_fn)"),
             HasSubstr("sapi_register_callback_adder"),
-            HasSubstr("SandboxeeCallbackRegistry::Instance()->LookUpThunk(\n"
-                      "              *sandbox, *sapi_thunk_pool_adder(), "
-                      "sapi_host_fn)"),
+            HasSubstr("SandboxeeCallbackRegistry::Instance()->LookUpThunk("
+                      "*sandbox, *sapi_thunk_pool_adder(), sapi_host_fn)"),
             HasSubstr("HostCallbackRegistry::Instance()->TrampolineFor")));
 }
 
@@ -1775,110 +1775,13 @@ TEST(EmitHostSrcTest,
   });
   ASSERT_THAT(src, IsOk());
   EXPECT_THAT(
-      *src,
-      AllOf(HasSubstr("#include <vector>"),
-            HasSubstr("sapi::lwbox::ReadNullTerminatedArray(\n"
-                      "            *sandbox, reinterpret_cast<uintptr_t>(tag), "
-                      "sizeof(*tag))"),
-            HasSubstr(
-                "sapi::lwbox::ReadNullTerminatedArray(\n"
-                "            *sandbox, reinterpret_cast<uintptr_t>(text16), "
-                "sizeof(*text16))")));
-}
-
-TEST(EmitHostSrcTest,
-     CopyFromAndBindNullTerminatedReturnUsesReadNullTerminatedArray) {
-  ir::Parameter ret{
-      .name = "sapi_ret_arg",
-      .type = PointerTo(ScalarType("const enum XmlFilterOp")),
-      .is_return_value = true,
-      .payload =
-          ir::BufferParam{
-              .direction = PointerDir::kOut,
-              .bounds = ir::bounds::NullTerminated{},
-              .context_bound =
-                  ContextBoundAnnotations{
-                      .copy_from_and_bind =
-                          CopyFromAndBindOutPtr{
-                              .context = "ctx",
-                              .binding_name = "sapi_ret_arg",
-                          },
-                  },
-          },
-  };
-  ir::Parameter ctx_param{
-      .name = "ctx",
-      .type = PointerTo(VoidType()),
-      .payload =
-          ir::OpaquePointerParam{
-              .direction = PointerDir::kSandboxOpaque,
-          },
-  };
-  absl::StatusOr<std::string> src = HostSrc(ir::Function{
-      .name = "get_ctx_ops",
-      .return_value = std::move(ret),
-      .parameters = {std::move(ctx_param)},
-  });
-  ASSERT_THAT(src, IsOk());
-  EXPECT_THAT(
-      *src,
+      CollapseWhitespace(*src),
       AllOf(
           HasSubstr("#include <vector>"),
-          ContainsRegex(
-              R"(sapi::lwbox::ReadNullTerminatedArray\(\s*\*sandbox,\s*sapi_sb_ptr,\s*sizeof\(\*sapi_returned_sb_ptr\)\))"),
-          ContainsRegex(
-              R"(HostBufferFor\(\s*\*sandbox,\s*ctx,\s*"sapi_ret_arg",\s*sapi_sb_ptr,\s*sapi_remote_arr\.size\(\)\))"),
-          HasSubstr("memcpy(sapi_host_copy, sapi_remote_arr.data(), "
-                    "sapi_remote_arr.size());"),
-          Not(HasSubstr("GetCString"))));
-}
-TEST(EmitHostSrcTest,
-     StructSyncNonCharNullTerminatedMemberUsesNullTerminatedByteSize) {
-  ir::Parameter pkt_param{
-      .name = "pkt",
-      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
-                                     .canonical_name = "struct Utf16Packet"}),
-      .payload =
-          ir::StructSyncParam{
-              .direction = PointerDir::kInOut,
-              .members =
-                  {
-                      ir::StructMemberSync{
-                          .member_name = "utf16_in",
-                          .parent_prefix = "pkt->",
-                          .direction = PointerDir::kIn,
-                          .bounds = ir::bounds::NullTerminated{},
-                      },
-                      ir::StructMemberSync{
-                          .member_name = "utf16_inout",
-                          .parent_prefix = "pkt->",
-                          .direction = PointerDir::kInOut,
-                          .bounds = ir::bounds::NullTerminated{},
-                      },
-                  },
-          },
-  };
-  absl::StatusOr<std::string> src = HostSrc(ir::Function{
-      .name = "process_utf16_packet",
-      .parameters = {std::move(pkt_param)},
-  });
-  ASSERT_THAT(src, IsOk());
-  EXPECT_THAT(
-      *src,
-      AllOf(HasSubstr("sapi_member_size_pkt_utf16_in =\n"
-                      "        sapi::lwbox::NullTerminatedByteSize("
-                      "pkt->utf16_in);"),
-            HasSubstr("sapi_member_size_pkt_utf16_inout =\n"
-                      "        sapi::lwbox::NullTerminatedByteSize("
-                      "pkt->utf16_inout);"),
-            HasSubstr("if (pkt->utf16_inout != nullptr &&\n"
-                      "        sapi_member_size_pkt_utf16_inout >= "
-                      "sizeof(*(pkt->utf16_inout)))"),
-            HasSubstr("memset(reinterpret_cast<char*>(pkt->utf16_inout) +\n"
-                      "                 sapi_member_size_pkt_utf16_inout - "
-                      "sizeof(*(pkt->utf16_inout)),\n"
-                      "             0, sizeof(*(pkt->utf16_inout)));"),
-            Not(HasSubstr("strlen"))));
+          HasSubstr("sapi::lwbox::ReadNullTerminatedArray(*sandbox, "
+                    "reinterpret_cast<uintptr_t>(tag), sizeof(*tag))"),
+          HasSubstr("sapi::lwbox::ReadNullTerminatedArray(*sandbox, "
+                    "reinterpret_cast<uintptr_t>(text16), sizeof(*text16))")));
 }
 
 TEST(EmitHostSrcTest,
@@ -1928,7 +1831,7 @@ TEST(EmitHostSrcTest,
   });
   ASSERT_THAT(src, IsOk());
   EXPECT_THAT(
-      *src,
+      CollapseWhitespace(*src),
       AllOf(HasSubstr("size_t sapi_count_lst = "
                       "sapi::lwbox::NullTerminatedCount(lst);"),
             HasSubstr("std::vector<const char*> sapi_ptrs_lst(sapi_count_lst + "
@@ -1936,10 +1839,9 @@ TEST(EmitHostSrcTest,
             HasSubstr(
                 "sandbox->CheckedMultiply(sizeof(const char*), sapi_count_lst "
                 "+ 1)"),
-            HasSubstr("sapi::lwbox::ReadNullTerminatedArray(\n"
-                      "                *sandbox, "
-                      "reinterpret_cast<uintptr_t>(atts),\n"
-                      "                sizeof(const unsigned char*))"),
+            HasSubstr("sapi::lwbox::ReadNullTerminatedArray(*sandbox, "
+                      "reinterpret_cast<uintptr_t>(atts), "
+                      "sizeof(const unsigned char*))"),
             HasSubstr("sapi_host_ptrs_atts.assign(sapi_count_atts + 1, "
                       "nullptr);")));
 }
@@ -2020,15 +1922,14 @@ TEST(EmitHostSrcTest,
   });
   ASSERT_THAT(src, IsOk());
   EXPECT_THAT(
-      *src,
+      CollapseWhitespace(*src),
       AllOf(HasSubstr("size_t sapi_count_l = "
                       "sapi::lwbox::NullTerminatedCount(l);"),
             HasSubstr("std::vector<LuaRegEntry> sapi_structs_l(sapi_count_l + "
                       "1);"),
             HasSubstr("sapi::lwbox::NullTerminatedByteSize(l[sapi_i].name)"),
-            HasSubstr("sapi_register_callback_lua_cfunc_cb(\n"
-                      "                reinterpret_cast<uintptr_t>(l[sapi_i]."
-                      "func))")));
+            HasSubstr("sapi_register_callback_lua_cfunc_cb("
+                      "reinterpret_cast<uintptr_t>(l[sapi_i].func))")));
 }
 
 TEST(EmitHostSrcTest, WrittenBackStructArrayChecksInMemberSizesAfterCopyback) {
@@ -2133,10 +2034,162 @@ TEST(EmitHostSrcTest,
       .parameters = {std::move(cb_param)},
   });
   ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(CollapseWhitespace(*src),
+              HasSubstr("sapi::lwbox::ReadNullTerminatedArray<KeyValuePair>("
+                        "*sandbox, reinterpret_cast<uintptr_t>(pairs))"));
+}
+
+TEST(EmitHostSrcTest,
+     CopyFromAndBindNullTerminatedReturnUsesReadNullTerminatedArray) {
+  ir::Parameter ret{
+      .name = "sapi_ret_arg",
+      .type = PointerTo(ScalarType("const enum XmlFilterOp")),
+      .is_return_value = true,
+      .payload =
+          ir::BufferParam{
+              .direction = PointerDir::kOut,
+              .bounds = ir::bounds::NullTerminated{},
+              .context_bound =
+                  ContextBoundAnnotations{
+                      .copy_from_and_bind =
+                          CopyFromAndBindOutPtr{
+                              .context = "ctx",
+                              .binding_name = "sapi_ret_arg",
+                          },
+                  },
+          },
+  };
+  ir::Parameter ctx_param{
+      .name = "ctx",
+      .type = PointerTo(VoidType()),
+      .payload =
+          ir::OpaquePointerParam{
+              .direction = PointerDir::kSandboxOpaque,
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "get_ctx_ops",
+      .return_value = std::move(ret),
+      .parameters = {std::move(ctx_param)},
+  });
+  ASSERT_THAT(src, IsOk());
   EXPECT_THAT(
       *src,
-      HasSubstr("sapi::lwbox::ReadNullTerminatedArray<KeyValuePair>(\n"
-                "            *sandbox, reinterpret_cast<uintptr_t>(pairs))"));
+      AllOf(
+          HasSubstr("#include <vector>"),
+          ContainsRegex(
+              R"(sapi::lwbox::ReadNullTerminatedArray\(\s*\*sandbox,\s*sapi_sb_ptr,\s*sizeof\(\*sapi_returned_sb_ptr\)\))"),
+          ContainsRegex(
+              R"(HostBufferFor\(\s*\*sandbox,\s*ctx,\s*"sapi_ret_arg",\s*sapi_sb_ptr,\s*sapi_remote_arr\.size\(\)\))"),
+          HasSubstr("memcpy(sapi_host_copy, sapi_remote_arr.data(), "
+                    "sapi_remote_arr.size());"),
+          Not(HasSubstr("GetCString"))));
+}
+
+TEST(EmitHostSrcTest,
+     StructSyncNonCharNullTerminatedMemberUsesNullTerminatedByteSize) {
+  ir::Parameter pkt_param{
+      .name = "pkt",
+      .type = PointerTo(ir::TypeInfo{.kind = ir::TypeKind::kStruct,
+                                     .canonical_name = "struct Utf16Packet"}),
+      .payload =
+          ir::StructSyncParam{
+              .direction = PointerDir::kInOut,
+              .members =
+                  {
+                      ir::StructMemberSync{
+                          .member_name = "utf16_in",
+                          .parent_prefix = "pkt->",
+                          .direction = PointerDir::kIn,
+                          .bounds = ir::bounds::NullTerminated{},
+                      },
+                      ir::StructMemberSync{
+                          .member_name = "utf16_inout",
+                          .parent_prefix = "pkt->",
+                          .direction = PointerDir::kInOut,
+                          .bounds = ir::bounds::NullTerminated{},
+                      },
+                  },
+          },
+  };
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "process_utf16_packet",
+      .parameters = {std::move(pkt_param)},
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(HasSubstr("sapi_member_size_pkt_utf16_in =\n"
+                      "        sapi::lwbox::NullTerminatedByteSize("
+                      "pkt->utf16_in);"),
+            HasSubstr("sapi_member_size_pkt_utf16_inout =\n"
+                      "        sapi::lwbox::NullTerminatedByteSize("
+                      "pkt->utf16_inout);"),
+            HasSubstr("if (pkt->utf16_inout != nullptr &&\n"
+                      "        sapi_member_size_pkt_utf16_inout >= "
+                      "sizeof(*(pkt->utf16_inout)))"),
+            HasSubstr("memset(reinterpret_cast<char*>(pkt->utf16_inout) +\n"
+                      "                 sapi_member_size_pkt_utf16_inout - "
+                      "sizeof(*(pkt->utf16_inout)),\n"
+                      "             0, sizeof(*(pkt->utf16_inout)));"),
+            Not(HasSubstr("strlen"))));
+}
+
+TEST(EmitHostSrcTest,
+     CopyFromAndBindReturnTakesPrecedenceOverSandboxGlobalLifetime) {
+  ir::TypeInfo char_type{.kind = ir::TypeKind::kScalar,
+                         .canonical_name = "const char",
+                         .is_const = true};
+  ir::TypeInfo ptr_type{
+      .kind = ir::TypeKind::kPointer,
+      .canonical_name = "const char *",
+      .pointee = std::make_shared<ir::TypeInfo>(char_type),
+  };
+  ir::TypeInfo void_type{.kind = ir::TypeKind::kVoid, .canonical_name = "void"};
+  ir::TypeInfo void_ptr_type{
+      .kind = ir::TypeKind::kPointer,
+      .canonical_name = "void *",
+      .pointee = std::make_shared<ir::TypeInfo>(void_type),
+  };
+
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "get_ctx_label",
+      .return_value =
+          ir::Parameter{
+              .name = "sapi_ret_arg",
+              .type = ptr_type,
+              .is_return_value = true,
+              .payload =
+                  ir::BufferParam{
+                      .direction = PointerDir::kOut,
+                      .bounds = ir::bounds::NullTerminated{},
+                      .lifetime = ir::lifetime::SandboxGlobal{},
+                      .context_bound =
+                          ContextBoundAnnotations{
+                              .copy_from_and_bind =
+                                  CopyFromAndBindOutPtr{
+                                      .context = "ctx",
+                                      .binding_name = "label",
+                                  },
+                          },
+                  },
+          },
+      .parameters =
+          {
+              ir::Parameter{
+                  .name = "ctx",
+                  .type = void_ptr_type,
+                  .payload = ir::OpaquePointerParam{},
+              },
+          },
+  });
+  ASSERT_THAT(src, IsOk());
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          ContainsRegex(
+              R"(HostBufferFor\(\s*\*sandbox,\s*ctx,\s*"label",\s*sapi_sb_ptr,)"),
+          Not(HasSubstr("GlobalStringRegistry"))));
 }
 
 TEST(EmitHostSrcTest,

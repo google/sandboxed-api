@@ -1583,10 +1583,9 @@ TEST_F(SandboxedLibraryEmitterTest,
   SAPI_ASSERT_OK_AND_ASSIGN(std::string host_src, emitter.EmitHostSrc(options));
   EXPECT_THAT(host_src, HasSubstr("sapi_structs_packets[sapi_i].inner.data"));
   EXPECT_THAT(host_src, HasSubstr("packets[sapi_i].inner.len"));
-  EXPECT_THAT(
-      host_src,
-      ContainsRegex(
-          R"(sapi::lwbox::ContextBindingRegistry::Instance\(\)->GetSize\(\s*\*sandbox,\s*ctx,\s*"elem_count"\))"));
+  EXPECT_THAT(CollapseWhitespace(host_src),
+              HasSubstr("sapi::lwbox::ContextBindingRegistry::Instance()"
+                        "->GetSize(*sandbox, ctx, \"elem_count\")"));
 }
 
 TEST_F(SandboxedLibraryEmitterTest,
@@ -2657,6 +2656,33 @@ TEST_F(SandboxedLibraryEmitterTest,
                 }
               )cc"),
               IsOk());
+}
+
+TEST_F(SandboxedLibraryEmitterTest,
+       UpgradesReturnCallbackTypedefFromHeaderTypedefToAnnotatedTypedef) {
+  GeneratorOptions options;
+  options.name = "MyLib";
+  options.out_file = "my_lib.h";
+  options.sandboxed_library_gen = true;
+  SandboxedLibraryEmitter emitter;
+
+  ASSERT_THAT(
+      RunFrontendAction(
+          R"cc(
+            typedef int (*hdr_cb)(const char* s);
+            extern "C" hdr_cb get_handler();
+
+            typedef int (*annotated_cb)(const char* s [[clang::annotate(
+                "sandbox", "in_ptr")]] [[clang::annotate("sandbox",
+                                                         "null_terminated")]]);
+            extern "C" annotated_cb get_handler();
+          )cc",
+          std::make_unique<GeneratorAction>(&emitter, &options)),
+      IsOk());
+  ASSERT_THAT(emitter.PostParseAllFiles(), IsOk());
+  SAPI_ASSERT_OK_AND_ASSIGN(std::string host_src, emitter.EmitHostSrc(options));
+  EXPECT_THAT(host_src, AllOf(HasSubstr("sapi_bind_thunk_annotated_cb("),
+                              Not(HasSubstr("sapi_bind_thunk_hdr_cb"))));
 }
 
 struct GeneratedLibraryOutputs {

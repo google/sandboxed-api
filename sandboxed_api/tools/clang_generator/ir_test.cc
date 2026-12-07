@@ -240,6 +240,32 @@ TEST(IrTest, VisitorPatternDispatch) {
 
 class IrConvertTest : public ::sapi::FrontendActionTest {
  protected:
+  static constexpr absl::string_view kStdStubs = R"cc(
+    namespace std {
+    template <typename CharT>
+    class basic_string {
+     public:
+      ~basic_string();
+    };
+    using string = basic_string<char>;
+
+    template <typename CharT>
+    class basic_string_view {
+     public:
+      ~basic_string_view();
+    };
+    using string_view = basic_string_view<char>;
+
+    template <typename T>
+    class function;
+    template <typename R, typename... Args>
+    class function<R(Args...)> {
+     public:
+      ~function();
+    };
+    }  // namespace std
+  )cc";
+
   absl::StatusOr<Function> ConvertSnippetToIR(
       absl::string_view code, absl::string_view target_name = "",
       const absl::flat_hash_map<std::string, RecordAnnotations>&
@@ -265,14 +291,13 @@ class IrConvertTest : public ::sapi::FrontendActionTest {
      public:
       ExtractAction(
           absl::string_view target_name, const ConversionContext& conv_ctx,
-          absl::flat_hash_map<std::string, RecordAnnotations>&
-              record_annotations,
+          absl::flat_hash_map<std::string, RecordAnnotations>& records,
           absl::flat_hash_map<std::string, CallbackTypedef>& callback_typedefs,
           absl::flat_hash_map<std::string, PointeeContract>& pointee_contracts,
           std::optional<Function>& out_func, absl::Status& out_status)
           : target_name_(target_name),
             conv_ctx_(conv_ctx),
-            record_annotations_(record_annotations),
+            records_(records),
             callback_typedefs_(callback_typedefs),
             pointee_contracts_(pointee_contracts),
             out_func_(out_func),
@@ -285,8 +310,7 @@ class IrConvertTest : public ::sapi::FrontendActionTest {
          public:
           Consumer(absl::string_view target_name,
                    const ConversionContext& conv_ctx,
-                   absl::flat_hash_map<std::string, RecordAnnotations>&
-                       record_annotations,
+                   absl::flat_hash_map<std::string, RecordAnnotations>& records,
                    absl::flat_hash_map<std::string, CallbackTypedef>&
                        callback_typedefs,
                    absl::flat_hash_map<std::string, PointeeContract>&
@@ -294,7 +318,7 @@ class IrConvertTest : public ::sapi::FrontendActionTest {
                    std::optional<Function>& out_func, absl::Status& out_status)
               : target_name_(target_name),
                 conv_ctx_(conv_ctx),
-                record_annotations_(record_annotations),
+                records_(records),
                 callback_typedefs_(callback_typedefs),
                 pointee_contracts_(pointee_contracts),
                 out_func_(out_func),
@@ -302,35 +326,16 @@ class IrConvertTest : public ::sapi::FrontendActionTest {
 
           void HandleTranslationUnit(clang::ASTContext& context) override {
             TraverseDecl(context.getTranslationUnitDecl());
-            for (const clang::FunctionDecl* func_decl : functions_) {
-              if (func_decl->getIdentifier() == nullptr ||
-                  !func_decl->getName().starts_with("sandbox_annotation_")) {
-                continue;
-              }
-              const auto* body = llvm::dyn_cast_or_null<clang::CompoundStmt>(
-                  func_decl->getBody());
-              if (body == nullptr || body->size() != 1) {
-                continue;
-              }
-              const auto* decl_stmt =
-                  llvm::dyn_cast<clang::DeclStmt>(body->body_front());
-              if (decl_stmt == nullptr || !decl_stmt->isSingleDecl()) {
-                continue;
-              }
-              const auto* record_decl =
-                  llvm::dyn_cast_or_null<clang::RecordDecl>(
-                      decl_stmt->getSingleDecl());
-              if (record_decl == nullptr) {
-                continue;
-              }
+            for (const clang::RecordDecl* rec : annotated_records_) {
               absl::StatusOr<RecordAnnotations> rec_ann =
-                  ParseRecordAnnotations(*record_decl);
+                  ParseRecordAnnotations(*rec);
               if (!rec_ann.ok()) {
                 out_status_ = rec_ann.status();
                 return;
               }
               std::string rec_name = rec_ann->name;
-              record_annotations_[std::move(rec_name)] = *std::move(rec_ann);
+              records_.insert_or_assign(std::move(rec_name),
+                                        *std::move(rec_ann));
             }
             for (const clang::TypedefNameDecl* td : typedefs_) {
               if (td != td->getMostRecentDecl() &&
@@ -383,10 +388,6 @@ class IrConvertTest : public ::sapi::FrontendActionTest {
               }
             }
             for (const clang::FunctionDecl* func_decl : functions_) {
-              if (func_decl->getIdentifier() != nullptr &&
-                  func_decl->getName().starts_with("sandbox_annotation_")) {
-                continue;
-              }
               if (target_name_.empty() ||
                   func_decl->getNameAsString() == target_name_ ||
                   func_decl->getNameAsString() == "Target" ||
@@ -414,6 +415,23 @@ class IrConvertTest : public ::sapi::FrontendActionTest {
           }
 
           bool VisitFunctionDecl(clang::FunctionDecl* func_decl) {
+            if (func_decl->getIdentifier() != nullptr &&
+                func_decl->getName().starts_with("sandbox_annotation_")) {
+              if (const auto* body =
+                      llvm::dyn_cast_or_null<clang::CompoundStmt>(
+                          func_decl->getBody());
+                  body != nullptr && body->size() == 1) {
+                if (const auto* ds =
+                        llvm::dyn_cast<clang::DeclStmt>(body->body_front());
+                    ds != nullptr && ds->isSingleDecl()) {
+                  if (const auto* rec = llvm::dyn_cast<clang::RecordDecl>(
+                          ds->getSingleDecl())) {
+                    annotated_records_.push_back(rec);
+                  }
+                }
+              }
+              return true;
+            }
             functions_.push_back(func_decl);
             return true;
           }
@@ -421,25 +439,25 @@ class IrConvertTest : public ::sapi::FrontendActionTest {
          private:
           std::string target_name_;
           const ConversionContext& conv_ctx_;
-          absl::flat_hash_map<std::string, RecordAnnotations>&
-              record_annotations_;
+          absl::flat_hash_map<std::string, RecordAnnotations>& records_;
           absl::flat_hash_map<std::string, CallbackTypedef>& callback_typedefs_;
           absl::flat_hash_map<std::string, PointeeContract>& pointee_contracts_;
           std::optional<Function>& out_func_;
           absl::Status& out_status_;
+          std::vector<const clang::RecordDecl*> annotated_records_;
           std::vector<const clang::TypedefNameDecl*> typedefs_;
           std::vector<const clang::TypedefNameDecl*> pointee_typedefs_;
           std::vector<const clang::FunctionDecl*> functions_;
         };
         return std::make_unique<Consumer>(
-            target_name_, conv_ctx_, record_annotations_, callback_typedefs_,
+            target_name_, conv_ctx_, records_, callback_typedefs_,
             pointee_contracts_, out_func_, out_status_);
       }
 
      private:
       std::string target_name_;
       const ConversionContext& conv_ctx_;
-      absl::flat_hash_map<std::string, RecordAnnotations>& record_annotations_;
+      absl::flat_hash_map<std::string, RecordAnnotations>& records_;
       absl::flat_hash_map<std::string, CallbackTypedef>& callback_typedefs_;
       absl::flat_hash_map<std::string, PointeeContract>& pointee_contracts_;
       std::optional<Function>& out_func_;
@@ -541,19 +559,10 @@ TEST_F(IrConvertTest, ASTToFunctionIRConversionWithCallback) {
 // came from so the emitter can reconstruct the host-side type.
 TEST_F(IrConvertTest, ASTToFunctionIRConversionWithFunctorCallback) {
   SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
-                            ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename T>
-      class function;
-      template <typename R, typename... Args>
-      class function<R(Args...)> {
-       public:
-        ~function();
-      };
-    }
+                            ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     extern "C" void register_functor(
         std::function<int(int code, const char* msg)> handler);
-  )",
+  )"),
                                                "register_functor"));
   ASSERT_EQ(func.parameters.size(), 1);
   const Parameter& cb_param = func.parameters[0];
@@ -691,24 +700,14 @@ TEST_F(IrConvertTest, CallbackTypedefWithRedeclarationsAndInputOutputBuffers) {
 // `CallbackTypedef` as a function pointer (`string_consumer_fn*`).
 TEST_F(IrConvertTest, CallbackTypedefWorksWithStdFunction) {
   SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
-                            ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename T>
-      class function;
-      template <typename R, typename... Args>
-      class function<R(Args...)> {
-       public:
-        ~function();
-      };
-    }
-
+                            ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     typedef int string_consumer_fn(
         const char* str [[clang::annotate("sandbox", "in_ptr")]]
                         [[clang::annotate("sandbox", "elem_sized_by", "len")]],
         unsigned long len);
 
     extern "C" void subscribe(std::function<string_consumer_fn> on_message);
-  )",
+  )"),
                                                "subscribe"));
   ASSERT_EQ(func.parameters.size(), 1);
   ASSERT_TRUE(func.parameters[0].Is<CallbackParam>());
@@ -1268,25 +1267,10 @@ TEST_F(IrConvertTest, RejectsStructReferences) {
 
 TEST_F(IrConvertTest, ASTToFunctionIRConversionWithStrings) {
   SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
-                            ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename CharT>
-      class basic_string {
-       public:
-        ~basic_string();
-      };
-      using string = basic_string<char>;
-
-      template <typename CharT>
-      class basic_string_view {
-       public:
-        ~basic_string_view();
-      };
-      using string_view = basic_string_view<char>;
-    }
+                            ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     extern "C" std::string process_strings(
         std::string val, std::string_view view, const std::string& ref);
-  )",
+  )"),
                                                "process_strings"));
   EXPECT_EQ(func.name, "process_strings");
   ASSERT_TRUE(func.return_value.has_value());
@@ -1320,17 +1304,9 @@ TEST_F(IrConvertTest, ASTToFunctionIRConversionWithStrings) {
 // value has to be synced back out of the sandbox after the call.
 TEST_F(IrConvertTest, ASTToFunctionIRConversionWithMutableStringRef) {
   SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
-                            ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename CharT>
-      class basic_string {
-       public:
-        ~basic_string();
-      };
-      using string = basic_string<char>;
-    }
+                            ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     extern "C" void fill_string(std::string& out, const std::string& in);
-  )",
+  )"),
                                                "fill_string"));
   ASSERT_EQ(func.parameters.size(), 2);
 
@@ -1359,25 +1335,10 @@ TEST_F(IrConvertTest, ASTToFunctionIRConversionWithMutableStringRef) {
 // under TypeKind::kStruct and marshal them as opaque records.
 TEST_F(IrConvertTest, ASTToFunctionIRConversionWithConstQualifiedStrings) {
   SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
-                            ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename CharT>
-      class basic_string {
-       public:
-        ~basic_string();
-      };
-      using string = basic_string<char>;
-
-      template <typename CharT>
-      class basic_string_view {
-       public:
-        ~basic_string_view();
-      };
-      using string_view = basic_string_view<char>;
-    }
+                            ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     extern "C" void take_const_strings(const std::string val,
                                        const std::string_view view);
-  )",
+  )"),
                                                "take_const_strings"));
   ASSERT_EQ(func.parameters.size(), 2);
 
@@ -1403,19 +1364,11 @@ TEST_F(IrConvertTest, ASTToFunctionIRConversionWithConstQualifiedStrings) {
 // back out of the sandbox after the call.
 TEST_F(IrConvertTest, ASTToFunctionIRConversionWithStringPointers) {
   SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
-                            ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename CharT>
-      class basic_string {
-       public:
-        ~basic_string();
-      };
-      using string = basic_string<char>;
-    }
+                            ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     extern "C" void copy_string(
         const std::string* in [[clang::annotate("sandbox", "in_ptr")]],
         std::string* out [[clang::annotate("sandbox", "out_ptr")]]);
-  )",
+  )"),
                                                "copy_string"));
   ASSERT_EQ(func.parameters.size(), 2);
 
@@ -1445,22 +1398,14 @@ TEST_F(IrConvertTest, ASTToFunctionIRConversionWithStringPointers) {
 // direction fall back to kInOut only when the callee could write through them.
 TEST_F(IrConvertTest, ASTToFunctionIRConversionWithStringConstPlacement) {
   SAPI_ASSERT_OK_AND_ASSIGN(const Function func,
-                            ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename CharT>
-      class basic_string {
-       public:
-        ~basic_string();
-      };
-      using string = basic_string<char>;
-    }
+                            ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     extern "C" void take_strings(
         const std::string* ptr_to_const
             [[clang::annotate("sandbox", "in_ptr")]],
         std::string* const const_ptr [[clang::annotate("sandbox", "in_ptr")]],
         std::string& ref,
         const std::string& const_ref);
-  )",
+  )"),
                                                "take_strings"));
   ASSERT_EQ(func.parameters.size(), 4);
 
@@ -1489,18 +1434,10 @@ TEST_F(IrConvertTest, ASTToFunctionIRConversionWithStringConstPlacement) {
 // would emit glue that copies out into a const std::string.
 TEST_F(IrConvertTest, RejectsConstStringWithOutDirection) {
   EXPECT_THAT(
-      ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename CharT>
-      class basic_string {
-       public:
-        ~basic_string();
-      };
-      using string = basic_string<char>;
-    }
+      ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     extern "C" void write_const_string(
         const std::string* out [[clang::annotate("sandbox", "out_ptr")]]);
-  )",
+  )"),
                          "write_const_string"),
       StatusIs(absl::StatusCode::kInvalidArgument,
                HasSubstr("a const C++ string cannot be an output parameter")));
@@ -1803,17 +1740,9 @@ TEST_F(IrConvertTest, ValidateAndLinkLibraryIRAliasPtrMissingOuterParamError) {
 // Only a by-value std::string return can own the bytes copied out of the
 // sandbox; the other forms would have to refer to a temporary.
 TEST_F(IrConvertTest, RejectsIndirectStringReturn) {
-  EXPECT_THAT(ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename CharT>
-      class basic_string {
-       public:
-        ~basic_string();
-      };
-      using string = basic_string<char>;
-    }
+  EXPECT_THAT(ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     extern "C" const std::string& borrow_string();
-  )",
+  )"),
                                  "borrow_string"),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("returns a C++ string indirectly")));
@@ -1930,18 +1859,9 @@ TEST_F(IrConvertTest, RejectsCallbackThatReturnsACallback) {
 // A functor is an object with captured state that only means anything in the
 // address space that built it, so no thunk can stand in for it.
 TEST_F(IrConvertTest, RejectsReturnedFunctor) {
-  EXPECT_THAT(ConvertSnippetToIR(R"(
-    namespace std {
-      template <typename T>
-      class function;
-      template <typename R, typename... Args>
-      class function<R(Args...)> {
-       public:
-        ~function();
-      };
-    }
+  EXPECT_THAT(ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
     std::function<void(int)> get_handler();
-  )",
+  )"),
                                  "get_handler"),
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("hands back C++ functor 'std::function'")));
@@ -4817,12 +4737,12 @@ TEST_F(IrConvertTest,
 }
 
 TEST_F(IrConvertTest,
-       RejectsMalformedStructSyncDirectionAccessPathAndContextBindings) {
+       RejectsMalformedStructSyncDirectionAccessPathAndReversedAnnotations) {
   // 1. Missing direction inside `{...}` in `struct_sync`.
   EXPECT_THAT(ConvertSnippetToIR(R"(
-    struct Packet { const char* name; };
+    struct Packet1 { const char* name; };
     extern "C" void missing_dir(
-        const Packet* pkt [[clang::annotate("sandbox", "in_ptr")]]
+        const Packet1* pkt [[clang::annotate("sandbox", "in_ptr")]]
         [[clang::annotate("sandbox", "struct_sync", "b1", "{pkt->name}", "$")]]);
   )",
                                  "missing_dir"),
@@ -6508,6 +6428,30 @@ TEST_F(IrConvertTest, ValidateAndLinkValidatesExplicitParamsOnHostThunkedFunc) {
   EXPECT_THAT(
       ValidateAndLinkLibraryIR(broken_lib),
       StatusIs(absl::StatusCode::kInvalidArgument, HasSubstr("missing_len")));
+}
+
+TEST_F(IrConvertTest,
+       UpgradesReturnCallbackTypedefFromHeaderTypedefToAnnotatedTypedef) {
+  // `ConvertSnippetToIR` passes the first declaration (`hdr_cb`) directly to
+  // `ConvertFunctionToIR`, exercising the rank 1 -> 2 upgrade across
+  // redeclarations inside `ConvertFunctionToIR`.
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      const Function func,
+      ConvertSnippetToIR(
+          R"cc(
+            typedef int (*hdr_cb)(const char* s);
+            extern "C" hdr_cb get_handler();
+
+            typedef int (*annotated_cb)(const char* s [[clang::annotate(
+                "sandbox", "in_ptr")]] [[clang::annotate("sandbox",
+                                                         "null_terminated")]]);
+            extern "C" annotated_cb get_handler();
+          )cc",
+          "get_handler"));
+  ASSERT_TRUE(func.return_value.has_value());
+  ASSERT_TRUE(func.return_value->Is<SandboxeeCallbackParam>());
+  EXPECT_EQ(func.return_value->As<SandboxeeCallbackParam>()->typedef_name,
+            "annotated_cb");
 }
 
 }  // namespace
