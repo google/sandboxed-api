@@ -847,6 +847,30 @@ TEST(CommsTest, RecvProtoBufFailsOnTagMismatch) {
   HandleCommunication(a, b);
 }
 
+TEST(CommsTest, RecvProtoBufBoundedRejectsOversized) {
+  const std::string data(160 * 1024, 'B');
+  auto a = [&data](Comms* comms) {
+    CommsTestMsg msg;
+    ASSERT_THAT(
+        comms->RecvProtoBufWithStatus(&msg, /*max_msg_size=*/256 * 1024),
+        IsOk());
+    ASSERT_THAT(msg.value_size(), Eq(1));
+    EXPECT_THAT(msg.value(0), Eq(data));
+
+    EXPECT_THAT(comms->RecvProtoBufWithStatus(&msg, /*max_msg_size=*/64),
+                StatusIs(absl::StatusCode::kResourceExhausted));
+    EXPECT_THAT(comms->IsTerminated(), IsTrue());
+  };
+  auto b = [&data](Comms* comms) {
+    CommsTestMsg msg;
+    msg.add_value(data);
+    ASSERT_THAT(comms->SendProtoBuf(msg), IsTrue());
+    // Second send may fail early with EPIPE once receiver rejects the header.
+    (void)comms->SendProtoBuf(msg);
+  };
+  HandleCommunication(a, b);
+}
+
 TEST(Comms, UpgradeToSharedMemory) {
   static constexpr size_t kSharedMemorySize = 1024 * 1024 * 16;
   auto a = [](Comms* comms) {

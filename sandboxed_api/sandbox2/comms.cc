@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -642,15 +643,17 @@ bool Comms::SendCreds() {
   return SendMsg({kTagCreds, 0}, "", nullptr, 0);
 }
 
-bool Comms::RecvProtoBuf(google::protobuf::MessageLite* message) {
-  return RecvProtoBufWithStatus(message).ok();
+bool Comms::RecvProtoBuf(google::protobuf::MessageLite* message, size_t max_msg_size) {
+  return RecvProtoBufWithStatus(message, max_msg_size).ok();
 }
 
-absl::Status Comms::RecvProtoBufWithStatus(google::protobuf::MessageLite* message) {
+absl::Status Comms::RecvProtoBufWithStatus(google::protobuf::MessageLite* message,
+                                           size_t max_msg_size) {
   uint32_t tag;
-  std::vector<uint8_t> bytes;
-  if (!RecvTLV(&tag, &bytes)) {
+  size_t length;
+  if (!RecvTL(&tag, &length)) {
     if (IsConnected()) {
+      Terminate();
       SAPI_RAW_LOG(ERROR, "RecvProtoBuf failed for (%s)", name_.c_str());
       return absl::InternalError(
           absl::StrFormat("RecvTLV failed for (%s)", name_));
@@ -659,9 +662,28 @@ absl::Status Comms::RecvProtoBufWithStatus(google::protobuf::MessageLite* messag
   }
 
   if (tag != kTagProto2) {
+    Terminate();
     SAPI_RAW_LOG(ERROR, "Expected tag: 0x%x, got: 0x%u", kTagProto2, tag);
     return absl::InternalError(
         absl::StrFormat("expected tag: 0x%x, got: 0x%u", kTagProto2, tag));
+  }
+
+  if (length > max_msg_size) {
+    Terminate();
+    SAPI_RAW_LOG(ERROR, "Maximum TLV message size exceeded: (%zu > %zu)",
+                 length, max_msg_size);
+    return absl::ResourceExhaustedError("maximum TLV message size exceeded");
+  }
+
+  std::vector<uint8_t> bytes(length);
+  if (length > 0 && !Recv(bytes.data(), length)) {
+    if (IsConnected()) {
+      Terminate();
+      SAPI_RAW_LOG(ERROR, "RecvProtoBuf failed for (%s)", name_.c_str());
+      return absl::InternalError(
+          absl::StrFormat("RecvTLV failed for (%s)", name_));
+    }
+    return absl::InternalError("RecvTLV failed");
   }
 
   absl::string_view bytes_view(reinterpret_cast<const char*>(bytes.data()),
@@ -669,6 +691,7 @@ absl::Status Comms::RecvProtoBufWithStatus(google::protobuf::MessageLite* messag
   absl::Cord cord =
       absl::MakeCordFromExternal(bytes_view, [bytes = std::move(bytes)]() {});
   if (!message->ParseFromString(cord)) {
+    message->Clear();
     return absl::InternalError("failed to parse proto from received bytes");
   }
   return absl::OkStatus();

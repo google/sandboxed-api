@@ -224,8 +224,13 @@ class Comms {
   }
 
   // Receives/sends protobufs.
-  bool RecvProtoBuf(google::protobuf::MessageLite* message);
-  absl::Status RecvProtoBufWithStatus(google::protobuf::MessageLite* message);
+  // Frames exceeding `max_msg_size` are rejected before allocating or reading
+  // payload bytes (`kResourceExhausted` / `false`).
+  bool RecvProtoBuf(google::protobuf::MessageLite* message,
+                    size_t max_msg_size = std::numeric_limits<size_t>::max());
+  absl::Status RecvProtoBufWithStatus(
+      google::protobuf::MessageLite* message,
+      size_t max_msg_size = std::numeric_limits<size_t>::max());
   bool SendProtoBuf(const google::protobuf::MessageLite& message);
 
   // Receives/sends Status objects.
