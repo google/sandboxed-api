@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "absl/status/status.h"
@@ -24,6 +25,7 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
+#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/substitute.h"
 #include "clang/AST/ASTContext.h"
@@ -91,6 +93,37 @@ std::optional<AccessPathParts> SplitAccessPath(absl::string_view path) {
       .parent_prefix = path.substr(0, split_end),
       .member_name = path.substr(split_end),
   };
+}
+
+absl::StatusOr<std::vector<ExtractedParam>> ExtractFunctionProtoParams(
+    clang::TypeSourceInfo* tsi, absl::string_view entity_label) {
+  if (tsi == nullptr) {
+    return absl::InvalidArgumentError(
+        absl::Substitute("$0 does not have type source info", entity_label));
+  }
+  std::optional<clang::FunctionProtoTypeLoc> ftl = GetFunctionProtoTypeLoc(tsi);
+  if (!ftl.has_value()) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0 does not have a function proto type loc", entity_label));
+  }
+  std::vector<ExtractedParam> params;
+  params.reserve(ftl->getNumParams());
+  for (unsigned i = 0; i < ftl->getNumParams(); ++i) {
+    const clang::ParmVarDecl* param = ftl->getParam(i);
+    if (param == nullptr) {
+      return absl::InvalidArgumentError(
+          absl::Substitute("$0 does not have param $1", entity_label, i));
+    }
+    std::string param_name = param->getNameAsString();
+    if (param_name.empty()) {
+      param_name = absl::StrFormat("cb_arg%u", i);
+    }
+    params.push_back(ExtractedParam{
+        .name = std::move(param_name),
+        .decl = param,
+    });
+  }
+  return params;
 }
 
 namespace {

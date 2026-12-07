@@ -34,13 +34,13 @@ void EmitWrapperDecl(std::string& out, const ir::Function& func);
 // library dependencies for sandbox execution.
 absl::StatusOr<std::string> EmitSandboxeeHdr(
     const GeneratorOptions& options, const ir::Library& library,
-    const absl::flat_hash_set<std::string>& includes);
+    const absl::flat_hash_set<std::string>& includes = {});
 
 // Generates the sandboxee C++ source implementing RPC wrapper thunks that
 // unpack arguments and invoke the target sandboxed library functions.
 absl::StatusOr<std::string> EmitSandboxeeSrc(
     const GeneratorOptions& options, const ir::Library& library,
-    const absl::flat_hash_set<std::string>& includes);
+    const absl::flat_hash_set<std::string>& includes = {});
 
 // Generates a stub `main()` that references every wrapped library function so
 // the linker retains their symbols for static and syscall analysis.
@@ -52,7 +52,7 @@ absl::StatusOr<std::string> EmitSandboxeeMain(const GeneratorOptions& options,
 // buffers.
 absl::StatusOr<std::string> EmitHostSrc(
     const GeneratorOptions& options, const ir::Library& library,
-    const absl::flat_hash_set<std::string>& includes);
+    const absl::flat_hash_set<std::string>& includes = {});
 
 }  // namespace sapi
 

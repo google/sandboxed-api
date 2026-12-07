@@ -16,12 +16,12 @@
 
 #include <cstdint>
 #include <cstring>
+#include <optional>
 #include <utility>
 
 #include "absl/status/status.h"
 #include "absl/strings/cord.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/SourceLocation.h"
 #include "llvm/ADT/StringRef.h"
@@ -37,8 +37,8 @@ absl::Status MakeStatusWithDiagnostic(clang::SourceLocation loc,
   absl::Status status(code, message);
   absl::Cord payload;
   uint64_t raw_loc = loc.getRawEncoding();
-  payload.Append(
-      absl::string_view(reinterpret_cast<char*>(&raw_loc), sizeof(raw_loc)));
+  payload.Append(absl::string_view(reinterpret_cast<const char*>(&raw_loc),
+                                   sizeof(raw_loc)));
   status.SetPayload(kSapiStatusPayload, std::move(payload));
   return status;
 }
@@ -48,7 +48,7 @@ absl::Status MakeStatusWithDiagnostic(clang::SourceLocation loc,
   return MakeStatusWithDiagnostic(loc, absl::StatusCode::kUnknown, message);
 }
 
-absl::optional<clang::SourceLocation> GetDiagnosticLocationFromStatus(
+std::optional<clang::SourceLocation> GetDiagnosticLocationFromStatus(
     const absl::Status& status) {
   if (auto payload =
           status.GetPayload(kSapiStatusPayload).value_or(absl::Cord());
@@ -57,7 +57,7 @@ absl::optional<clang::SourceLocation> GetDiagnosticLocationFromStatus(
     memcpy(&raw_encoding, payload.Flatten().data(), sizeof(raw_encoding));
     return clang::SourceLocation::getFromRawEncoding(raw_encoding);
   }
-  return absl::nullopt;
+  return std::nullopt;
 }
 
 clang::DiagnosticBuilder Report(clang::DiagnosticsEngine& de,

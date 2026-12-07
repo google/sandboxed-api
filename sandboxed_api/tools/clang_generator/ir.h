@@ -24,9 +24,10 @@
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/status.h"
-#include "absl/strings/match.h"
+#include "absl/strings/ascii.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/strings/strip.h"
 #include "sandboxed_api/tools/clang_generator/annotations.h"
 
 namespace sapi {
@@ -98,16 +99,27 @@ struct TypeInfo {
            pointee->canonical_name == "std::string";
   }
 
+  // Returns a mutable local-variable spelling for this type: strips a trailing
+  // top-level `const` from pointer types (preserving pointee constness, e.g.
+  // `"const char *const"` -> `"const char *"`), or strips a leading `"const "`
+  // from non-pointer types.
+  std::string value_type_name() const {
+    absl::string_view name = canonical_name;
+    if (is_pointer()) {
+      if (is_const && absl::ConsumeSuffix(&name, "const")) {
+        name = absl::StripTrailingAsciiWhitespace(name);
+      }
+      return std::string(name);
+    }
+    return std::string(absl::StripPrefix(name, "const "));
+  }
+
   // Returns the pointee type name without leading 'const ' qualifier.
   // Note: Clang canonical type names format const-qualified pointees with a
   // leading "const " prefix.
   std::string unqualified_pointee_type_name() const {
     if (pointee == nullptr) return "";
-    absl::string_view name = pointee->canonical_name;
-    if (absl::StartsWith(name, "const ")) {
-      name = name.substr(6);
-    }
-    return std::string(name);
+    return std::string(absl::StripPrefix(pointee->canonical_name, "const "));
   }
 
   // Returns the pointee type suitable for declaring a mutable local variable of
@@ -115,18 +127,7 @@ struct TypeInfo {
   // strips only a trailing top-level `const` on the inner pointer while
   // preserving pointee constness (`const char *`).
   std::string pointee_value_type_name() const {
-    if (pointee == nullptr) return "";
-    if (pointee->is_pointer()) {
-      absl::string_view name = pointee->canonical_name;
-      if (pointee->is_const && absl::EndsWith(name, "const")) {
-        name.remove_suffix(5);
-        while (!name.empty() && name.back() == ' ') {
-          name.remove_suffix(1);
-        }
-      }
-      return std::string(name);
-    }
-    return unqualified_pointee_type_name();
+    return pointee != nullptr ? pointee->value_type_name() : "";
   }
 };
 
@@ -243,8 +244,8 @@ struct ScalarParam {};
 struct Parameter;
 
 // Buffer pointer parameter (contiguous elements or bytes in memory).
-// Null-terminated C-strings are buffers whose `bounds.kind` is
-// `BufferBounds::Kind::kNullTerminated`.
+// Null-terminated arrays are buffers whose `bounds` holds
+// `bounds::NullTerminated`.
 // When `pointee` is non-null, this parameter is a multi-level pointer
 // (`T**`, `T***`, etc.) whose dereferenced level (`*p` or `p[i]`) is
 // described by `*pointee`.
@@ -314,8 +315,6 @@ struct StructSyncParam {
   BufferBounds array_bounds = bounds::Singleton{};
   ContextBoundAnnotations context_bound;
 };
-
-struct Parameter;
 
 // Function pointer or functor callback parameter.
 struct CallbackParam {

@@ -16,17 +16,14 @@
 #define SANDBOXED_API_TOOLS_CLANG_GENERATOR_SANDBOXED_LIBRARY_EMITTER_H_
 
 #include <string>
-#include <utility>
 #include <vector>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/container/flat_hash_set.h"
 #include "absl/status/status.h"
-#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
 #include "absl/strings/string_view.h"
 #include "clang/AST/Decl.h"
-#include "sandboxed_api/tools/clang_generator/annotations.h"
 #include "sandboxed_api/tools/clang_generator/emitter_base.h"
 #include "sandboxed_api/tools/clang_generator/ir.h"
 
@@ -91,12 +88,10 @@ class SandboxedLibraryEmitter : public EmitterBase {
   // does not collide with the real declaration. Unwraps that function body and
   // dispatches on the inner declaration kind.
   absl::Status ParseAnnotationWrapperFunc(const clang::FunctionDecl& decl);
-
   absl::Status ParseRecordAnnotations(const clang::RecordDecl& decl);
   absl::Status ParseCallbackTypedef(const clang::TypedefNameDecl& decl);
   absl::Status ParsePointeeContract(const clang::TypedefNameDecl& decl);
 
-  absl::flat_hash_set<std::string> includes_;
   // True while the generator processes the first input file.
   bool in_first_input_file_ = true;
   // Function declarations already processed in the active translation unit;

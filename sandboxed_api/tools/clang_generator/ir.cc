@@ -125,8 +125,20 @@ bool Parameter::should_clear_bindings() const {
       payload);
 }
 
-const Parameter* Function::FindParameter(absl::string_view param_name) const {
-  for (const auto& param : parameters) {
+namespace {
+
+// Resolves a parameter reference made by a sizing annotation against the
+// parameter list that encloses the annotation. For a top-level parameter that
+// is the function's own parameter list; for a parameter of a callback it is
+// the callback's own parameter list.
+//
+// There is deliberately no fallback to the enclosing function's parameters: a
+// callback only ever sees the arguments it is passed, so sizing one of its
+// buffers by a name it cannot reach is a mistake even though the generated
+// trampoline would happen to have that name in scope.
+const Parameter* FindInScope(absl::Span<const Parameter> scope,
+                             absl::string_view param_name) {
+  for (const Parameter& param : scope) {
     if (param.name == param_name) {
       return &param;
     }
@@ -134,13 +146,14 @@ const Parameter* Function::FindParameter(absl::string_view param_name) const {
   return nullptr;
 }
 
+}  // namespace
+
+const Parameter* Function::FindParameter(absl::string_view param_name) const {
+  return FindInScope(parameters, param_name);
+}
+
 Parameter* Function::FindParameter(absl::string_view param_name) {
-  for (auto& param : parameters) {
-    if (param.name == param_name) {
-      return &param;
-    }
-  }
-  return nullptr;
+  return const_cast<Parameter*>(FindInScope(parameters, param_name));
 }
 
 const Function* Library::FindFunction(absl::string_view func_name) const {
@@ -162,25 +175,6 @@ Function* Library::FindFunction(absl::string_view func_name) {
 }
 
 namespace {
-
-// Resolves a parameter reference made by a sizing annotation against the
-// parameter list that encloses the annotation. For a top-level parameter that
-// is the function's own parameter list; for a parameter of a callback it is
-// the callback's own parameter list.
-//
-// There is deliberately no fallback to the enclosing function's parameters: a
-// callback only ever sees the arguments it is passed, so sizing one of its
-// buffers by a name it cannot reach is a mistake even though the generated
-// trampoline would happen to have that name in scope.
-const Parameter* FindInScope(absl::Span<const Parameter> scope,
-                             absl::string_view param_name) {
-  for (const Parameter& param : scope) {
-    if (param.name == param_name) {
-      return &param;
-    }
-  }
-  return nullptr;
-}
 
 // Returns the single sibling parameter a sizing expression refers to, if it
 // refers to exactly one: a direct parameter reference ("len") or a
@@ -409,6 +403,20 @@ absl::Status ValidateBufferBounds(absl::Span<const Parameter> scope,
       buffer_bounds);
 }
 
+absl::Status CheckNoDeepStructSyncInCallback(absl::string_view scope_desc,
+                                             absl::string_view role,
+                                             const Parameter& param) {
+  if (const auto* sync = param.As<StructSyncParam>()) {
+    if (!sync->members.empty() || !sync->callbacks.empty()) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1: deeply synced or callback-bearing struct pointers are not "
+          "supported in callbacks",
+          scope_desc, role));
+    }
+  }
+  return absl::OkStatus();
+}
+
 // Validates sizing annotations on the parameters and return value of a
 // callback. Sibling references resolve against the callback's own parameter
 // list.
@@ -416,14 +424,8 @@ absl::Status ValidateCallbackScope(absl::string_view cb_param_name,
                                    const CallbackParam& cb) {
   const std::string scope_desc = absl::StrCat("callback ", cb_param_name);
   for (const Parameter& cb_param : cb.callback_parameters) {
-    if (const auto* sync = cb_param.As<StructSyncParam>()) {
-      if (!sync->members.empty() || !sync->callbacks.empty()) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "$0 parameter $1: deeply synced or callback-bearing struct "
-            "pointers are not supported in callbacks",
-            scope_desc, cb_param.name));
-      }
-    }
+    ABSL_RETURN_IF_ERROR(CheckNoDeepStructSyncInCallback(
+        scope_desc, absl::StrCat("parameter ", cb_param.name), cb_param));
     if (const auto* buf = cb_param.As<BufferParam>()) {
       ABSL_RETURN_IF_ERROR(ValidateBufferBounds(
           cb.callback_parameters, scope_desc,
@@ -500,14 +502,9 @@ absl::Status ValidateAndLinkParameter(Function& func, Parameter& param,
                          : absl::StrCat("parameter ", param.name);
 
   if (func.invoker_for_typedef.has_value()) {
-    if (const auto* sync = param.As<StructSyncParam>()) {
-      if (!sync->members.empty() || !sync->callbacks.empty()) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "callback typedef $0 $1: deeply synced or callback-bearing struct "
-            "pointers are not supported in callbacks",
-            *func.invoker_for_typedef, role));
-      }
-    }
+    ABSL_RETURN_IF_ERROR(CheckNoDeepStructSyncInCallback(
+        absl::StrCat("callback typedef ", *func.invoker_for_typedef), role,
+        param));
   }
 
   const LifetimePolicy* policy = nullptr;
@@ -531,38 +528,40 @@ absl::Status ValidateAndLinkParameter(Function& func, Parameter& param,
     if (is_top_level && buf->pointee == nullptr && param.IsOutput() &&
         !param.is_return_value &&
         !buf->context_bound.copy_from_and_bind.has_value()) {
+      auto find_inout_sibling =
+          [&](absl::string_view expr) -> std::optional<absl::string_view> {
+        if (!absl::StartsWith(absl::StripAsciiWhitespace(expr), "*")) {
+          return std::nullopt;
+        }
+        std::optional<absl::string_view> sibling = SoleReferencedParam(expr);
+        if (!sibling.has_value()) {
+          return std::nullopt;
+        }
+        const Parameter* sib = FindInScope(scope, *sibling);
+        return (sib != nullptr && sib != &param && sib->IsInOut())
+                   ? sibling
+                   : std::nullopt;
+      };
       if (const auto* elem = std::get_if<bounds::ElemCount>(&buf->bounds)) {
-        absl::string_view trimmed = absl::StripAsciiWhitespace(elem->size_expr);
-        std::optional<absl::string_view> sibling =
-            SoleReferencedParam(elem->size_expr);
-        if (absl::StartsWith(trimmed, "*") && sibling.has_value()) {
-          const Parameter* sib = FindInScope(scope, *sibling);
-          if (sib != nullptr && sib != &param && sib->IsInOut()) {
-            buf->bounds = bounds::ElemSizedByOutparam{
-                .outparam_name = std::string(*sibling),
-                .capacity_expr =
-                    absl::Substitute("($0 == nullptr ? 0 : "
-                                     "sandbox->CheckedMultiply(sizeof(*$1), "
-                                     "sapi::lwbox::CheckedToSizeT(*$0)))",
-                                     *sibling, param.name),
-            };
-          }
+        if (auto sibling = find_inout_sibling(elem->size_expr)) {
+          buf->bounds = bounds::ElemSizedByOutparam{
+              .outparam_name = std::string(*sibling),
+              .capacity_expr =
+                  absl::Substitute("($0 == nullptr ? 0 : "
+                                   "sandbox->CheckedMultiply(sizeof(*$1), "
+                                   "sapi::lwbox::CheckedToSizeT(*$0)))",
+                                   *sibling, param.name),
+          };
         }
       } else if (const auto* byte =
                      std::get_if<bounds::ByteCount>(&buf->bounds)) {
-        absl::string_view trimmed = absl::StripAsciiWhitespace(byte->size_expr);
-        std::optional<absl::string_view> sibling =
-            SoleReferencedParam(byte->size_expr);
-        if (absl::StartsWith(trimmed, "*") && sibling.has_value()) {
-          const Parameter* sib = FindInScope(scope, *sibling);
-          if (sib != nullptr && sib != &param && sib->IsInOut()) {
-            buf->bounds = bounds::ByteSizedByOutparam{
-                .outparam_name = std::string(*sibling),
-                .capacity_expr = absl::Substitute(
-                    "($0 == nullptr ? 0 : sapi::lwbox::CheckedToSizeT(*$0))",
-                    *sibling),
-            };
-          }
+        if (auto sibling = find_inout_sibling(byte->size_expr)) {
+          buf->bounds = bounds::ByteSizedByOutparam{
+              .outparam_name = std::string(*sibling),
+              .capacity_expr = absl::Substitute(
+                  "($0 == nullptr ? 0 : sapi::lwbox::CheckedToSizeT(*$0))",
+                  *sibling),
+          };
         }
       }
 
@@ -613,21 +612,28 @@ absl::Status ValidateAndLinkParameter(Function& func, Parameter& param,
     ABSL_RETURN_IF_ERROR(ValidateBufferBounds(
         func.parameters, absl::StrCat("Function ", func.name), role,
         sync->array_bounds));
-    bool invalid_bounds =
-        std::visit(absl::Overload{
-                       [](const bounds::ElemCount& elem) {
-                         return absl::StartsWith(
-                             absl::StripAsciiWhitespace(elem.size_expr), "*");
-                       },
-                       [](const bounds::ByteCount& byte) {
-                         return absl::StartsWith(
-                             absl::StripAsciiWhitespace(byte.size_expr), "*");
-                       },
-                       [](const bounds::ElemSizedByOutparam&) { return true; },
-                       [](const bounds::ByteSizedByOutparam&) { return true; },
-                       [](const auto&) { return false; },
-                   },
-                   sync->array_bounds);
+    bool invalid_bounds = std::visit(
+        absl::Overload{
+            [](const bounds::ElemCount& elem) {
+              return absl::StartsWith(
+                  absl::StripAsciiWhitespace(elem.size_expr), "*");
+            },
+            [](const bounds::ByteCount& byte) {
+              return absl::StartsWith(
+                  absl::StripAsciiWhitespace(byte.size_expr), "*");
+            },
+            [](const bounds::ElemSizedByOutparam&) { return true; },
+            [](const bounds::ByteSizedByOutparam&) { return true; },
+            [](const auto& b) {
+              using T = std::decay_t<decltype(b)>;
+              static_assert(
+                  IsOneOf<T, bounds::Singleton, bounds::NullTerminated,
+                          bounds::SizedByBinding>,
+                  "Unhandled BufferBounds in StructSyncParam check!");
+              return false;
+            },
+        },
+        sync->array_bounds);
     if (invalid_bounds) {
       return absl::InvalidArgumentError(absl::Substitute(
           "Function $0 $1 does not support pointer-dereference or "

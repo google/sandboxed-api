@@ -27,7 +27,6 @@
 #include "absl/strings/ascii.h"
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
-#include "absl/strings/str_format.h"
 #include "absl/strings/string_view.h"
 #include "absl/strings/strip.h"
 #include "absl/strings/substitute.h"
@@ -1534,13 +1533,11 @@ absl::StatusOr<CallbackTypedef> ParseCallbackTypedef(
         "typedef $0 is not a function pointer or function type",
         typedef_name.str()));
   }
-  std::optional<clang::FunctionProtoTypeLoc> ftl =
-      ast::GetFunctionProtoTypeLoc(decl.getTypeSourceInfo());
-  if (!ftl.has_value()) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "callback typedef $0 does not have a function proto type loc",
-        typedef_name.str()));
-  }
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<ast::ExtractedParam> extracted_params,
+      ast::ExtractFunctionProtoParams(
+          decl.getTypeSourceInfo(),
+          absl::StrCat("callback typedef ", typedef_name.str())));
 
   CallbackTypedef cb_typedef;
   cb_typedef.name = typedef_name;
@@ -1559,31 +1556,22 @@ absl::StatusOr<CallbackTypedef> ParseCallbackTypedef(
       typedef_name, proto->getReturnType().getCanonicalType(),
       cb_typedef.return_annotations));
 
-  cb_typedef.params.reserve(ftl->getNumParams());
-  for (unsigned i = 0; i < ftl->getNumParams(); ++i) {
-    const clang::ParmVarDecl* param = ftl->getParam(i);
-    if (param == nullptr) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "callback typedef $0 does not have param $1", typedef_name.str(), i));
-    }
-    std::string param_name = param->getNameAsString();
-    if (param_name.empty()) {
-      param_name = absl::StrFormat("cb_arg%u", i);
-    }
+  cb_typedef.params.reserve(extracted_params.size());
+  for (auto& extracted : extracted_params) {
     ABSL_ASSIGN_OR_RETURN(Annotations param_annotations,
-                          ParseAnnotations(param_name, param));
+                          ParseAnnotations(extracted.name, extracted.decl));
     if (!param_annotations.pointee_contract.has_value()) {
       if (const clang::TypedefNameDecl* pt_td =
-              FindPointeeTypedef(param->getType());
+              FindPointeeTypedef(extracted.decl->getType());
           pt_td != nullptr && HasSandboxAnnotations(*pt_td)) {
         param_annotations.pointee_contract = pt_td->getNameAsString();
       }
     }
     ABSL_RETURN_IF_ERROR(CheckCallbackTypedefAnnotationsAreContextIndependent(
-        typedef_name, absl::StrCat("parameter ", param_name),
+        typedef_name, absl::StrCat("parameter ", extracted.name),
         param_annotations));
     cb_typedef.params.push_back(CallbackTypedefParam{
-        .name = std::move(param_name),
+        .name = std::move(extracted.name),
         .annotations = std::move(param_annotations),
     });
   }

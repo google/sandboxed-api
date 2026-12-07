@@ -1673,6 +1673,54 @@ TEST(IrTypeInfoTest, IndirectionDepthAndBaseTypeQueries) {
   EXPECT_FALSE(str_ptr.is_pointee_arithmetic());
 }
 
+TEST(IrTypeInfoTest, ValueTypeNameStripsTopLevelConstOnly) {
+  TypeInfo plain_int{.kind = TypeKind::kScalar, .canonical_name = "int"};
+  EXPECT_EQ(plain_int.value_type_name(), "int");
+
+  TypeInfo const_int{
+      .kind = TypeKind::kScalar,
+      .canonical_name = "const int",
+      .is_const = true,
+  };
+  EXPECT_EQ(const_int.value_type_name(), "int");
+
+  TypeInfo const_struct{
+      .kind = TypeKind::kStruct,
+      .canonical_name = "const struct Foo",
+      .is_const = true,
+  };
+  EXPECT_EQ(const_struct.value_type_name(), "struct Foo");
+
+  TypeInfo const_char{
+      .kind = TypeKind::kScalar,
+      .canonical_name = "const char",
+      .is_const = true,
+  };
+  TypeInfo ptr_to_const{
+      .kind = TypeKind::kPointer,
+      .canonical_name = "const char *",
+      .is_const = false,
+      .pointee = std::make_shared<TypeInfo>(const_char),
+  };
+  EXPECT_EQ(ptr_to_const.value_type_name(), "const char *");
+
+  TypeInfo const_ptr_to_const{
+      .kind = TypeKind::kPointer,
+      .canonical_name = "const char *const",
+      .is_const = true,
+      .pointee = std::make_shared<TypeInfo>(const_char),
+  };
+  EXPECT_EQ(const_ptr_to_const.value_type_name(), "const char *");
+
+  TypeInfo const_ptr_to_mut{
+      .kind = TypeKind::kPointer,
+      .canonical_name = "int *const",
+      .is_const = true,
+      .pointee = std::make_shared<TypeInfo>(plain_int),
+  };
+  EXPECT_EQ(const_ptr_to_mut.value_type_name(), "int *");
+}
+
 // Callback parameters annotated with alias_ptr are linked to the enclosing
 // function's host opaque parameters as part of ValidateAndLinkLibraryIR. Each
 // distinct outer parameter gets its own handle, and two callback parameters
@@ -6452,6 +6500,117 @@ TEST_F(IrConvertTest,
   ASSERT_TRUE(func.return_value->Is<SandboxeeCallbackParam>());
   EXPECT_EQ(func.return_value->As<SandboxeeCallbackParam>()->typedef_name,
             "annotated_cb");
+}
+
+TEST(IrValidationTest, RejectsDeepOrCallbackStructSyncInCallbacksAndInvokers) {
+  auto make_struct_ptr_param = [](StructSyncParam sync) {
+    return Parameter{
+        .name = "pkt",
+        .type =
+            TypeInfo{
+                .kind = TypeKind::kPointer,
+                .canonical_name = "struct Packet *",
+                .pointee = std::make_shared<TypeInfo>(TypeInfo{
+                    .kind = TypeKind::kStruct,
+                    .canonical_name = "struct Packet",
+                }),
+            },
+        .payload = std::move(sync),
+    };
+  };
+
+  StructSyncParam deep_sync{
+      .direction = PointerDir::kIn,
+      .members = {StructMemberSync{.member_name = "buf",
+                                   .parent_prefix = "pkt->",
+                                   .direction = PointerDir::kIn}},
+  };
+  StructSyncParam callback_sync{
+      .direction = PointerDir::kIn,
+      .callbacks = {StructCallbackField{.member_name = "fn",
+                                        .typedef_name = "my_cb"}},
+  };
+  StructSyncParam shallow_sync{
+      .direction = PointerDir::kIn,
+      .is_shallow = true,
+  };
+
+  // Callback parameter with deeply synced members or callback fields is
+  // rejected; shallow sync is accepted.
+  for (const StructSyncParam& bad : {deep_sync, callback_sync}) {
+    Library lib{
+        .name = "MyLib",
+        .functions =
+            {
+                Function{
+                    .name = "run_cb",
+                    .parameters =
+                        {
+                            Parameter{
+                                .name = "cb",
+                                .type = {.kind = TypeKind::kCallback,
+                                         .canonical_name =
+                                             "void (*)(struct Packet *)"},
+                                .payload =
+                                    CallbackParam{
+                                        .callback_parameters =
+                                            {make_struct_ptr_param(bad)},
+                                    },
+                            },
+                        },
+                },
+            },
+    };
+    EXPECT_THAT(
+        ValidateAndLinkLibraryIR(lib),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("deeply synced or callback-bearing struct pointers "
+                           "are not supported in callbacks")));
+  }
+
+  Library ok_lib{
+      .name = "MyLib",
+      .functions =
+          {
+              Function{
+                  .name = "run_shallow_cb",
+                  .parameters =
+                      {
+                          Parameter{
+                              .name = "cb",
+                              .type = {.kind = TypeKind::kCallback,
+                                       .canonical_name =
+                                           "void (*)(struct Packet *)"},
+                              .payload =
+                                  CallbackParam{
+                                      .callback_parameters =
+                                          {make_struct_ptr_param(shallow_sync)},
+                                  },
+                          },
+                      },
+              },
+          },
+  };
+  EXPECT_THAT(ValidateAndLinkLibraryIR(ok_lib), IsOk());
+
+  // Callback typedef invoker with deeply synced members is also rejected.
+  Library invoker_lib{
+      .name = "MyLib",
+      .functions =
+          {
+              Function{
+                  .name = InvokerName("packet_cb"),
+                  .parameters = {make_struct_ptr_param(deep_sync)},
+                  .invoker_for_typedef = "packet_cb",
+              },
+          },
+  };
+  EXPECT_THAT(
+      ValidateAndLinkLibraryIR(invoker_lib),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("callback typedef packet_cb parameter pkt: deeply "
+                         "synced or callback-bearing struct pointers are not "
+                         "supported in callbacks")));
 }
 
 }  // namespace

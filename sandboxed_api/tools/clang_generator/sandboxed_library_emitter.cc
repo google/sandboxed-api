@@ -327,6 +327,68 @@ absl::Status CheckAnnotatedOnce(const clang::FunctionDecl& decl,
   return absl::OkStatus();
 }
 
+// Extracts the single declaration from a `sandbox_annotation_*` wrapper
+// function body (which must contain one `DeclStmt` with one `Decl`).
+absl::StatusOr<const clang::Decl*> GetAnnotatedDecl(
+    const clang::FunctionDecl& decl) {
+  // Omit the macro-generated wrapper function name from the error message; the
+  // Clang diagnostic location already points to the user's annotation macro.
+  const absl::Status malformed = absl::InvalidArgumentError(
+      "a sandbox annotation must contain exactly one declaration");
+
+  const auto* body =
+      llvm::dyn_cast_or_null<clang::CompoundStmt>(decl.getBody());
+  if (body == nullptr || body->size() != 1) {
+    return malformed;
+  }
+  const auto* decl_stmt = llvm::dyn_cast<clang::DeclStmt>(body->body_front());
+  if (decl_stmt == nullptr || !decl_stmt->isSingleDecl() ||
+      decl_stmt->getSingleDecl() == nullptr) {
+    return malformed;
+  }
+  return decl_stmt->getSingleDecl();
+}
+
+// Extracts a string initializer from `decl` (such as `SANDBOX_HOST_CODE` or
+// `SANDBOX_SANDBOXEE_CODE`), supporting both `char[]` string-literal
+// initializers and `constexpr const char*` expressions.
+absl::StatusOr<std::string> EvaluateVarString(const clang::VarDecl& decl,
+                                              absl::string_view ann_name) {
+  const clang::Expr* init = decl.getAnyInitializer();
+  if (init != nullptr && !init->isValueDependent() &&
+      !init->isTypeDependent() && !init->containsErrors()) {
+    if (const auto* str_lit =
+            llvm::dyn_cast<clang::StringLiteral>(init->IgnoreParenImpCasts());
+        str_lit != nullptr) {
+      if (str_lit->isOrdinary() || str_lit->isUTF8()) {
+        return str_lit->getString().str();
+      }
+      return absl::InvalidArgumentError(absl::Substitute(
+          "variable $0: `$1` must be initialized with an ordinary or UTF-8 "
+          "string literal",
+          decl.getNameAsString(), ann_name));
+    }
+    const clang::QualType init_type = init->getType().getCanonicalType();
+    const clang::QualType char_type =
+        init_type->isPointerType()
+            ? init_type->getPointeeType()
+            : (init_type->isArrayType()
+                   ? init_type->castAsArrayTypeUnsafe()->getElementType()
+                   : clang::QualType());
+    if (!char_type.isNull() &&
+        (char_type->isCharType() || char_type->isChar8Type())) {
+      if (std::optional<std::string> str =
+              init->tryEvaluateString(decl.getASTContext());
+          str.has_value()) {
+        return *std::move(str);
+      }
+    }
+  }
+  return absl::InvalidArgumentError(absl::Substitute(
+      "variable $0: `$1` must be initialized with a string literal",
+      decl.getNameAsString(), ann_name));
+}
+
 constexpr absl::string_view kThunkTargetPlaceholder =
     "__sapi_thunk_target_symbol_placeholder__";
 
@@ -414,11 +476,10 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
       decl->getName().starts_with(kSandboxAnnotationPrefix)) {
     return ParseAnnotationWrapperFunc(*decl);
   }
-  // Record callback typedef references before filtering out ignored functions
-  // so that a typedef referenced only by an ignored function is not reported as
-  // unused. Walk all redeclarations because the first declaration in the
-  // translation unit (from the library header) may spell out a raw function
-  // pointer while a later redeclaration attaches the callback typedef.
+  // Record callback and pointee typedef references before filtering out ignored
+  // functions so that a typedef referenced only by an ignored function is not
+  // reported as unused. Inspect all redeclarations because `decl` may spell out
+  // a raw function pointer while another redeclaration attaches the typedef.
   auto record_pointee_use = [&](const clang::ParmVarDecl* p) {
     if (p == nullptr) {
       return;
@@ -718,37 +779,10 @@ absl::Status SandboxedLibraryEmitter::AddFunction(clang::FunctionDecl* decl) {
   return absl::OkStatus();
 }
 
-namespace {
-
-// Extracts the single declaration from a `sandbox_annotation_*` wrapper
-// function body (which must contain one `DeclStmt` with one `Decl`).
-absl::StatusOr<const clang::Decl*> GetAnnotatedDecl(
-    const clang::FunctionDecl& decl) {
-  // Omit the macro-generated wrapper function name from the error message; the
-  // Clang diagnostic location already points to the user's annotation macro.
-  const absl::Status malformed = absl::InvalidArgumentError(
-      "a sandbox annotation must contain exactly one declaration");
-
-  const auto* body =
-      llvm::dyn_cast_or_null<clang::CompoundStmt>(decl.getBody());
-  if (body == nullptr || body->size() != 1) {
-    return malformed;
-  }
-  const auto* decl_stmt = llvm::dyn_cast<clang::DeclStmt>(body->body_front());
-  if (decl_stmt == nullptr || !decl_stmt->isSingleDecl() ||
-      decl_stmt->getSingleDecl() == nullptr) {
-    return malformed;
-  }
-  return decl_stmt->getSingleDecl();
-}
-
-}  // namespace
-
 absl::Status SandboxedLibraryEmitter::ParseAnnotationWrapperFunc(
     const clang::FunctionDecl& decl) {
   ABSL_ASSIGN_OR_RETURN(const clang::Decl* annotated, GetAnnotatedDecl(decl));
 
-  // Dispatch on the inner declaration kind.
   if (const auto* record_decl = llvm::dyn_cast<clang::RecordDecl>(annotated)) {
     return ParseRecordAnnotations(*record_decl);
   }
@@ -777,7 +811,6 @@ absl::Status SandboxedLibraryEmitter::ParseRecordAnnotations(
   }
   return absl::OkStatus();
 }
-
 absl::Status SandboxedLibraryEmitter::AddTypedef(clang::TypedefNameDecl* decl) {
   clang::SourceManager& source_manager =
       decl->getASTContext().getSourceManager();
@@ -882,50 +915,6 @@ absl::Status SandboxedLibraryEmitter::ParsePointeeContract(
   }
   return absl::OkStatus();
 }
-
-namespace {
-
-// Extracts a string initializer from `decl` (such as `SANDBOX_HOST_CODE` or
-// `SANDBOX_SANDBOXEE_CODE`), supporting both `char[]` string-literal
-// initializers and `constexpr const char*` expressions.
-absl::StatusOr<std::string> EvaluateVarString(const clang::VarDecl& decl,
-                                              absl::string_view ann_name) {
-  const clang::Expr* init = decl.getAnyInitializer();
-  if (init != nullptr && !init->isValueDependent() &&
-      !init->isTypeDependent() && !init->containsErrors()) {
-    if (const auto* str_lit =
-            llvm::dyn_cast<clang::StringLiteral>(init->IgnoreParenImpCasts());
-        str_lit != nullptr) {
-      if (str_lit->isOrdinary() || str_lit->isUTF8()) {
-        return str_lit->getString().str();
-      }
-      return absl::InvalidArgumentError(absl::Substitute(
-          "variable $0: `$1` must be initialized with an ordinary or UTF-8 "
-          "string literal",
-          decl.getNameAsString(), ann_name));
-    }
-    const clang::QualType init_type = init->getType().getCanonicalType();
-    const clang::QualType char_type =
-        init_type->isPointerType()
-            ? init_type->getPointeeType()
-            : (init_type->isArrayType()
-                   ? init_type->castAsArrayTypeUnsafe()->getElementType()
-                   : clang::QualType());
-    if (!char_type.isNull() &&
-        (char_type->isCharType() || char_type->isChar8Type())) {
-      if (std::optional<std::string> str =
-              init->tryEvaluateString(decl.getASTContext());
-          str.has_value()) {
-        return *std::move(str);
-      }
-    }
-  }
-  return absl::InvalidArgumentError(absl::Substitute(
-      "variable $0: `$1` must be initialized with a string literal",
-      decl.getNameAsString(), ann_name));
-}
-
-}  // namespace
 
 absl::Status SandboxedLibraryEmitter::AddVar(clang::VarDecl* decl) {
   if (const auto* lexical_parent =
@@ -1076,12 +1065,12 @@ SandboxedLibraryEmitter::~SandboxedLibraryEmitter() = default;
 
 absl::StatusOr<std::string> SandboxedLibraryEmitter::EmitSandboxeeHdr(
     const GeneratorOptions& options) const {
-  return sapi::EmitSandboxeeHdr(options, library_ir_, includes_);
+  return sapi::EmitSandboxeeHdr(options, library_ir_);
 }
 
 absl::StatusOr<std::string> SandboxedLibraryEmitter::EmitSandboxeeSrc(
     const GeneratorOptions& options) const {
-  return sapi::EmitSandboxeeSrc(options, library_ir_, includes_);
+  return sapi::EmitSandboxeeSrc(options, library_ir_);
 }
 
 absl::StatusOr<std::string> SandboxedLibraryEmitter::EmitSandboxeeMain(
@@ -1091,7 +1080,7 @@ absl::StatusOr<std::string> SandboxedLibraryEmitter::EmitSandboxeeMain(
 
 absl::StatusOr<std::string> SandboxedLibraryEmitter::EmitHostSrc(
     const GeneratorOptions& options) const {
-  return sapi::EmitHostSrc(options, library_ir_, includes_);
+  return sapi::EmitHostSrc(options, library_ir_);
 }
 
 }  // namespace sapi

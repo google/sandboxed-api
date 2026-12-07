@@ -29,8 +29,10 @@
 #include "sandboxed_api/tools/clang_generator/ast_utils.h"
 
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
@@ -44,6 +46,8 @@
 #include "clang/AST/ASTContext.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/RecursiveASTVisitor.h"
+#include "clang/AST/Type.h"
+#include "clang/AST/TypeLoc.h"
 #include "clang/Basic/LLVM.h"
 #include "clang/Frontend/CompilerInstance.h"
 #include "clang/Frontend/FrontendAction.h"
@@ -547,6 +551,60 @@ TEST(SplitAccessPathTest, ParsesValidPathsAndRejectsMalformedOnes) {
   EXPECT_FALSE(ast::SplitAccessPath("pkt->.data").has_value());
   EXPECT_FALSE(ast::SplitAccessPath("pkt->sub..data").has_value());
   EXPECT_FALSE(ast::SplitAccessPath("pkt->sub.").has_value());
+}
+
+TEST_F(AstCaptureTest, ExtractFunctionProtoParamsHandlesSuccessAndErrors) {
+  // Null TypeSourceInfo.
+  EXPECT_THAT(
+      ast::ExtractFunctionProtoParams(nullptr, "callback cb"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("callback cb does not have type source info")));
+
+  // Missing FunctionProtoTypeLoc (non-function typedef).
+  ASSERT_THAT(
+      RunOnDecl<clang::TypedefNameDecl>(
+          "typedef int NotAFunc;", "NotAFunc",
+          [](const clang::TypedefNameDecl* decl) {
+            EXPECT_THAT(
+                ast::ExtractFunctionProtoParams(decl->getTypeSourceInfo(),
+                                                "typedef NotAFunc"),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("typedef NotAFunc does not have a function "
+                                   "proto type loc")));
+            return absl::OkStatus();
+          }),
+      IsOk());
+
+  // Valid prototype (named + unnamed fallback) and null ParmVarDecl branch.
+  ASSERT_THAT(
+      RunOnDecl<clang::TypedefNameDecl>(
+          "typedef int (*MyCb)(int, const char* msg);", "MyCb",
+          [](const clang::TypedefNameDecl* decl) -> absl::Status {
+            clang::TypeSourceInfo* tsi = decl->getTypeSourceInfo();
+            ABSL_ASSIGN_OR_RETURN(
+                std::vector<ast::ExtractedParam> params,
+                ast::ExtractFunctionProtoParams(tsi, "typedef MyCb"));
+            EXPECT_EQ(params.size(), 2u);
+            if (params.size() == 2u) {
+              EXPECT_EQ(params[0].name, "cb_arg0");
+              EXPECT_NE(params[0].decl, nullptr);
+              EXPECT_EQ(params[1].name, "msg");
+              EXPECT_NE(params[1].decl, nullptr);
+            }
+
+            std::optional<clang::FunctionProtoTypeLoc> ftl =
+                ast::GetFunctionProtoTypeLoc(tsi);
+            EXPECT_TRUE(ftl.has_value());
+            if (ftl.has_value()) {
+              ftl->setParam(1, nullptr);
+              EXPECT_THAT(
+                  ast::ExtractFunctionProtoParams(tsi, "typedef MyCb"),
+                  StatusIs(absl::StatusCode::kInvalidArgument,
+                           HasSubstr("typedef MyCb does not have param 1")));
+            }
+            return absl::OkStatus();
+          }),
+      IsOk());
 }
 
 }  // namespace

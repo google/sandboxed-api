@@ -16,6 +16,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include "absl/status/status.h"
 #include "absl/status/statusor.h"
@@ -80,6 +81,16 @@ std::string PrefixStructMemberSizeExpr(const clang::RecordDecl& record_decl,
 std::string PrefixStructMemberBindingExpr(const clang::RecordDecl& record_decl,
                                           absl::string_view parent_prefix,
                                           absl::string_view binding_expr);
+
+struct ExtractedParam {
+  std::string name;
+  const clang::ParmVarDecl* decl;
+};
+
+// Extracts the parameter names (falling back to `"cb_arg0"`, `"cb_arg1"`, ...
+// when unnamed) and `ParmVarDecl` pointers from a function prototype `tsi`.
+absl::StatusOr<std::vector<ExtractedParam>> ExtractFunctionProtoParams(
+    clang::TypeSourceInfo* tsi, absl::string_view entity_label);
 
 // Returns the source text of `decl` with the SANDBOX_* annotation macros
 // removed.

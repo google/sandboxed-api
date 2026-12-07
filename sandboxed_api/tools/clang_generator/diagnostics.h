@@ -15,9 +15,10 @@
 #ifndef SANDBOXED_API_TOOLS_CLANG_GENERATOR_DIAGNOSTICS_H_
 #define SANDBOXED_API_TOOLS_CLANG_GENERATOR_DIAGNOSTICS_H_
 
+#include <optional>
+
 #include "absl/status/status.h"
 #include "absl/strings/string_view.h"
-#include "absl/types/optional.h"
 #include "clang/Basic/Diagnostic.h"
 #include "clang/Basic/SourceLocation.h"
 
@@ -35,7 +36,7 @@ absl::Status MakeStatusWithDiagnostic(clang::SourceLocation loc,
                                       absl::string_view message);
 
 // Extracts the Clang source location encoded in a status payload.
-absl::optional<clang::SourceLocation> GetDiagnosticLocationFromStatus(
+std::optional<clang::SourceLocation> GetDiagnosticLocationFromStatus(
     const absl::Status& status);
 
 clang::DiagnosticBuilder Report(clang::DiagnosticsEngine& de,
