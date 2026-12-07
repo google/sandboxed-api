@@ -134,7 +134,8 @@ target_link_libraries(sandbox2_util_seccomp_unotify
          absl::statusor
          sandbox2::syscall
          sapi::fileops
-  PRIVATE absl::cleanup
+  PRIVATE absl::check
+          absl::cleanup
           absl::log
           absl::strings
           absl::synchronization

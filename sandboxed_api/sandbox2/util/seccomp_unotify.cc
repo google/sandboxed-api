@@ -23,7 +23,6 @@
 #include <syscall.h>
 #include <unistd.h>
 
-#include <array>
 #include <cerrno>
 #include <cstdint>
 #include <cstdlib>
@@ -32,6 +31,7 @@
 #include <utility>
 
 #include "absl/cleanup/cleanup.h"
+#include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
 #include "absl/synchronization/notification.h"
@@ -92,21 +92,16 @@ class OsSeccompUnotify : public SeccompUnotify::SeccompUnotifyInterface {
 };
 
 bool TestUserNotifFlagContinueSupport() {
-  constexpr int kSpecialSyscall = 0x12345;
-  std::array<sock_filter, 4> code = {{
-      LOAD_SYSCALL_NR,
-      BPF_JUMP(BPF_JMP + BPF_JEQ + BPF_K, kSpecialSyscall, 0, 1),
-      BPF_STMT(BPF_RET + BPF_K, SECCOMP_RET_USER_NOTIF),
-      ALLOW,
-  }};
-  sock_fprog prog = {
-      .len = code.size(),
-      .filter = code.data(),
-  };
   absl::Notification setup_done;
+  absl::Notification test_done;
   FDCloser notify_fd;
-  sapi::Thread th([&notify_fd, &setup_done, &prog]() {
+  sapi::Thread th([&notify_fd, &setup_done, &test_done]() {
     absl::Cleanup cleanup = [&setup_done] { setup_done.Notify(); };
+    sock_filter code = ALLOW;
+    sock_fprog prog = {
+        .len = 1,
+        .filter = &code,
+    };
     if (prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) {
       VLOG(3) << "Failed to set PR_SET_NO_NEW_PRIVS" << sapi::StrError(errno);
       return;
@@ -120,20 +115,10 @@ bool TestUserNotifFlagContinueSupport() {
     }
     notify_fd = FDCloser(ret);
     std::move(cleanup).Invoke();
-    // Block maskable signals (e.g., SIGPROF) so they do not interrupt the probe
-    // syscall and cause the kernel to drop the pending notification (ENOENT).
-    sigset_t mask;
-    sigset_t old_mask;
-    sigfillset(&mask);
-    const bool masked = pthread_sigmask(SIG_BLOCK, &mask, &old_mask) == 0;
-    absl::Cleanup restore_mask = [masked, &old_mask] {
-      if (masked) {
-        pthread_sigmask(SIG_SETMASK, &old_mask, nullptr);
-      }
-    };
-    static_cast<void>(TEMP_FAILURE_RETRY(util::Syscall(kSpecialSyscall)));
+    test_done.WaitForNotification();
   });
   absl::Cleanup join_thread = [&th] { th.Join(); };
+  absl::Cleanup notify_done = [&test_done] { test_done.Notify(); };
   setup_done.WaitForNotification();
   if (notify_fd.get() == -1) {
     VLOG(3) << "Failed to setup notify_fd";
@@ -144,32 +129,13 @@ bool TestUserNotifFlagContinueSupport() {
     VLOG(3) << "Failed to init unotify: " << status;
     return false;
   }
-  // Retry ENOENT in case an unblocked internal signal aborted the notification;
-  // unsupported SECCOMP_USER_NOTIF_FLAG_CONTINUE fails with EINVAL instead.
-  constexpr int kMaxAttempts = 10;
-  for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
-    absl::StatusOr<seccomp_notif> req = unotify.Receive();
-    if (!req.ok()) {
-      if (absl::IsNotFound(req.status())) {
-        VLOG(3) << "Unotify receive interrupted (ENOENT), retrying";
-        continue;
-      }
-      VLOG(3) << "Failed to receive unotify: " << req.status();
-      return false;
-    }
-
-    if (absl::Status status = unotify.RespondContinue(*req); !status.ok()) {
-      if (absl::IsNotFound(status)) {
-        VLOG(3) << "Unotify respond continue interrupted (ENOENT), retrying";
-        continue;
-      }
-      VLOG(3) << "Failed to respond continue: " << status;
-      return false;
-    }
-    return true;
-  }
-  VLOG(3) << "Failed to probe unotify continue support after retries";
-  return false;
+  std::move(notify_done).Invoke();
+  seccomp_notif req = {};
+  // Kernel first checks flags validity then looks for the notification, so we
+  // get a EINVAL vs ENOENT signal.
+  absl::Status status = unotify.RespondContinue(req);
+  CHECK(!status.ok());
+  return !absl::IsInvalidArgument(status);
 }
 }  // namespace
 
