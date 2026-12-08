@@ -408,8 +408,6 @@ void Namespace::InitializeNamespaces(uid_t uid, gid_t gid,
 
 // This function should not allocate any memory!.
 void Namespace::InitializeSharedPidNamespaces() {
-  SAPI_RAW_PCHECK(mount("none", "/", "", MS_PRIVATE | MS_REC, nullptr) == 0,
-                  "making / private failed");
   SAPI_RAW_PCHECK(
       mount("proc", "/proc", "proc", MS_NODEV | MS_NOEXEC | MS_NOSUID,
             "hidepid=ptraceable") == 0,
