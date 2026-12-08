@@ -33,6 +33,7 @@
 #include "absl/strings/match.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "sandboxed_api/config.h"
 #include "sandboxed_api/sandbox2/allowlists/all_syscalls.h"
@@ -40,6 +41,7 @@
 #include "sandboxed_api/sandbox2/allowlists/seccomp_speculation.h"
 #include "sandboxed_api/sandbox2/allowlists/speculative_store_bypass.h"
 #include "sandboxed_api/sandbox2/executor.h"
+#include "sandboxed_api/sandbox2/notify.h"
 #include "sandboxed_api/sandbox2/policybuilder.h"
 #include "sandboxed_api/sandbox2/result.h"
 #include "sandboxed_api/sandbox2/sandbox2.h"
@@ -758,6 +760,70 @@ TEST_P(PolicyTest, InstallSharedMemoryWithMinimalPolicy) {
   ASSERT_EQ(result.final_status(), sandbox2::Result::OK);
   EXPECT_EQ(result.reason_code(), 0);
   EXPECT_EQ(res->data()[0], 'A');
+}
+
+class AllowAllTraceNotify : public Notify {
+ public:
+  TraceAction EventSyscallTrace(const Syscall& syscall) override {
+    trace_called_ = true;
+    return TraceAction::kAllow;
+  }
+
+  bool trace_called() const { return trace_called_; }
+
+ private:
+  bool trace_called_ = false;
+};
+
+#ifdef SAPI_X86_64
+TEST_P(PolicyTest, StackedSeccompTraceStillReportsArchViolation) {
+  const std::string path = GetTestSourcePath("sandbox2/testcases/policy");
+  std::vector<std::string> args = {path, "16"};
+  PolicyBuilder builder = CreateDefaultPermissiveTestPolicy(path);
+  if (GetParam()) {
+    builder.CollectStacktracesOnSignal(false);
+  }
+  auto notify = std::make_unique<AllowAllTraceNotify>();
+  AllowAllTraceNotify* notify_ptr = notify.get();
+  Sandbox2 s2(std::make_unique<Executor>(path, args), builder.BuildOrDie(),
+              std::move(notify));
+  if (GetParam()) {
+    ASSERT_THAT(s2.EnableUnotifyMonitor(), IsOk());
+  }
+
+  Result result = s2.Run();
+
+  EXPECT_FALSE(notify_ptr->trace_called());
+  ASSERT_THAT(result.final_status(), Eq(Result::VIOLATION));
+  EXPECT_THAT(result.reason_code(), Eq(Result::VIOLATION_ARCH));
+  EXPECT_THAT(result.GetSyscallArch(), Eq(sapi::cpu::kX86));
+  ASSERT_TRUE(result.GetSyscall() != nullptr);
+  EXPECT_THAT(result.GetSyscall()->nr(), Eq(1));
+}
+#endif  // SAPI_X86_64
+
+TEST_P(PolicyTest, StackedSeccompTraceOutOfRangeDataStillViolates) {
+  const std::string path = GetTestSourcePath("sandbox2/testcases/policy");
+  std::vector<std::string> args = {path, "17"};
+  PolicyBuilder builder =
+      CreateDefaultPermissiveTestPolicy(path).AddPolicyOnSyscall(
+          __NR_personality, {SANDBOX2_TRACE});
+  if (GetParam()) {
+    builder.CollectStacktracesOnSignal(false);
+  }
+  auto executor = std::make_unique<Executor>(path, args);
+  executor->limits()->set_walltime_limit(absl::Seconds(10));
+  Sandbox2 s2(std::move(executor), builder.BuildOrDie());
+  if (GetParam()) {
+    ASSERT_THAT(s2.EnableUnotifyMonitor(), IsOk());
+  }
+
+  Result result = s2.Run();
+
+  ASSERT_THAT(result.final_status(), Eq(Result::VIOLATION));
+  EXPECT_THAT(result.reason_code(), Eq(Result::VIOLATION_SYSCALL));
+  ASSERT_TRUE(result.GetSyscall() != nullptr);
+  EXPECT_THAT(result.GetSyscall()->nr(), Eq(__NR_personality));
 }
 
 INSTANTIATE_TEST_SUITE_P(Sandbox2, PolicyTest, ::testing::Values(false, true),

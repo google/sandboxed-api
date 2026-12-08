@@ -117,7 +117,7 @@ class PtraceMonitor : public MonitorBase {
 
   // Ptrace events:
   // Syscall violation processing path.
-  void EventPtraceSeccomp(pid_t pid, int event_msg);
+  void EventPtraceSeccomp(pid_t pid);
 
   // Processes exit path.
   void EventPtraceExit(pid_t pid, int event_msg);

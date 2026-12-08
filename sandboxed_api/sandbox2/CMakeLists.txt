@@ -53,9 +53,11 @@ add_library(sandbox2_regs ${SAPI_LIB_TYPE}
 add_library(sandbox2::regs ALIAS sandbox2_regs)
 target_link_libraries(sandbox2_regs
   PUBLIC absl::status
+         absl::statusor
          sapi::config
          sandbox2::syscall
   PRIVATE absl::core_headers
+          absl::status_macros
           absl::strings
           sapi::strerror
           sapi::base
@@ -999,6 +1001,9 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
   )
   target_link_libraries(sandbox2_regs_test PRIVATE
     absl::check
+    absl::status
+    absl::status_matchers
+    absl::statusor
     sapi::config
     sandbox2::bpf_helper
     sandbox2::regs
@@ -1250,6 +1255,7 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
     absl::span
     absl::status_matchers
     absl::strings
+    absl::time
     sandbox2::allowlists_all_syscalls
     sandbox2::allowlists_seccomp_speculation
     sandbox2::allowlists_speculative_store_bypass

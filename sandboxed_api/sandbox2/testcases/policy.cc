@@ -14,7 +14,11 @@
 
 // A binary that tries x86_64 compat syscalls, ptrace and clone untraced.
 
+#include <linux/audit.h>
+#include <linux/bpf_common.h>
+#include <linux/filter.h>
 #include <linux/prctl.h>
+#include <linux/seccomp.h>
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -22,6 +26,7 @@
 #include <unistd.h>
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -215,7 +220,48 @@ void TestSpeculativeStoreBypassAllowed() {
     exit(EXIT_FAILURE);
   }
 }
+
+void TestStackedSeccompTraceHostArchCompatSyscall() {
+  struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+               static_cast<uint32_t>(offsetof(struct seccomp_data, arch))),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, AUDIT_ARCH_I386, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K,
+               SECCOMP_RET_TRACE | (sapi::cpu::kX8664 & SECCOMP_RET_DATA)),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {
+      .len = static_cast<uint16_t>(sizeof(filter) / sizeof(filter[0])),
+      .filter = filter,
+  };
+  if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) {
+    printf("seccomp failed: %d\n", errno);
+    exit(EXIT_FAILURE);
+  }
+  TestAMD64SyscallMismatch();
+}
 #endif  // SAPI_X86_64
+
+void TestStackedSeccompTraceOutOfRangeData() {
+  struct sock_filter filter[] = {
+      BPF_STMT(BPF_LD | BPF_W | BPF_ABS,
+               static_cast<uint32_t>(offsetof(struct seccomp_data, nr))),
+      BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, __NR_personality, 0, 1),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRACE | 0xffff),
+      BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+  };
+  struct sock_fprog prog = {
+      .len = static_cast<uint16_t>(sizeof(filter) / sizeof(filter[0])),
+      .filter = filter,
+  };
+  if (syscall(__NR_seccomp, SECCOMP_SET_MODE_FILTER, 0, &prog) != 0) {
+    printf("seccomp failed: %d\n", errno);
+    exit(EXIT_FAILURE);
+  }
+  syscall(__NR_personality, 0xffffffffUL);
+  printf("Syscall violation should have been discovered by now\n");
+  exit(EXIT_FAILURE);
+}
 
 int main(int argc, char* argv[]) {
   // Disable buffering.
@@ -274,7 +320,13 @@ int main(int argc, char* argv[]) {
     case 15:
       TestSpeculativeStoreBypassAllowed();
       break;
+    case 16:
+      TestStackedSeccompTraceHostArchCompatSyscall();
+      break;
 #endif  // SAPI_X86_64
+    case 17:
+      TestStackedSeccompTraceOutOfRangeData();
+      break;
     default:
       printf("Unknown test: %d\n", testno);
       return EXIT_FAILURE;

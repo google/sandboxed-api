@@ -817,22 +817,21 @@ void PtraceMonitor::ActionProcessSyscallViolation(
   }
 }
 
-void PtraceMonitor::EventPtraceSeccomp(pid_t pid, int event_msg) {
-  if (event_msg < sapi::cpu::Architecture::kUnknown ||
-      event_msg > sapi::cpu::Architecture::kMax) {
-    // We've observed that, if the process has exited, the event_msg may contain
-    // the exit status even though we haven't received the exit event yet.
-    // To work around this, if the event msg is not in the range of the known
-    // architectures, we assume that it's an exit status. We deal with it by
-    // ignoring this event, and we'll get the exit event in the next iteration.
-    LOG(WARNING) << "received event_msg for unknown architecture: " << event_msg
-                 << "; the program may have exited";
+void PtraceMonitor::EventPtraceSeccomp(pid_t pid) {
+  absl::StatusOr<Syscall> syscall = Regs::FetchSeccompSyscallInfo(pid);
+  if (!syscall.ok()) {
+    // Ignore if the process was killed in the meanwhile or moved out of the
+    // seccomp stop into PTRACE_EVENT_EXIT (PTRACE_SYSCALL_INFO_NONE).
+    if (absl::IsNotFound(syscall.status()) ||
+        absl::IsFailedPrecondition(syscall.status())) {
+      LOG(WARNING) << "failed to fetch syscall info: " << syscall.status();
+      return;
+    }
+    LOG(ERROR) << "failed to fetch syscall info: " << syscall.status();
+    SetExitStatusCode(Result::INTERNAL_ERROR, Result::FAILED_FETCH);
     return;
   }
 
-  // If the seccomp-policy is using RET_TRACE, we request that it returns the
-  // syscall architecture identifier in the SECCOMP_RET_DATA.
-  const auto syscall_arch = static_cast<sapi::cpu::Architecture>(event_msg);
   Regs regs(pid);
   auto status = regs.Fetch();
   if (!status.ok()) {
@@ -846,16 +845,15 @@ void PtraceMonitor::EventPtraceSeccomp(pid_t pid, int event_msg) {
     return;
   }
 
-  Syscall syscall = regs.ToSyscall(syscall_arch);
-  // If the architecture of the syscall used is different that the current host
+  // If the architecture of the syscall used is different from the current host
   // architecture, report a violation.
-  if (syscall_arch != Syscall::GetHostArch()) {
-    ActionProcessSyscallViolation(&regs, syscall,
+  if (syscall->arch() != Syscall::GetHostArch()) {
+    ActionProcessSyscallViolation(&regs, *syscall,
                                   ViolationType::kArchitectureSwitch);
     return;
   }
 
-  ActionProcessSyscall(&regs, syscall);
+  ActionProcessSyscall(&regs, *syscall);
 }
 
 void PtraceMonitor::EventSyscallExit(pid_t pid) {
@@ -1107,7 +1105,7 @@ void PtraceMonitor::StateProcessStopped(pid_t pid, int status) {
       break;
     case PTRACE_EVENT_SECCOMP:
       VLOG(2) << "PID: " << pid << " PTRACE_EVENT_SECCOMP: " << event_msg;
-      EventPtraceSeccomp(pid, event_msg);
+      EventPtraceSeccomp(pid);
       break;
     default:
       LOG(ERROR) << "Unknown ptrace event: " << __WPTRACEEVENT(status)

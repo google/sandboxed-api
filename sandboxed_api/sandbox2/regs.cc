@@ -21,15 +21,19 @@
 #include <sys/uio.h>  // IWYU pragma: keep // used for iovec
 
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 
 #include "absl/base/optimization.h"
 #include "absl/status/status.h"
+#include "absl/status/status_macros.h"
+#include "absl/status/statusor.h"
 #include "absl/strings/str_cat.h"
 #include "sandboxed_api/config.h"
 #include "sandboxed_api/sandbox2/syscall.h"
 
 namespace sandbox2 {
+namespace {
 
 #ifndef NT_ARM_SYSTEM_CALL
 #define NT_ARM_SYSTEM_CALL 0x404
@@ -41,37 +45,114 @@ namespace sandbox2 {
 #endif
 #endif
 
-#if defined(SAPI_RISCV64)
 #ifndef PTRACE_GET_SYSCALL_INFO
 #define PTRACE_GET_SYSCALL_INFO 0x420e
 #endif
 
-constexpr int kPtraceSyscallInfoEntry = 1;
-constexpr int kPtraceSyscallInfoSeccomp = 3;
+constexpr uint8_t kPtraceSyscallInfoNone = 0;
+constexpr uint8_t kPtraceSyscallInfoEntry = 1;
+constexpr uint8_t kPtraceSyscallInfoExit = 2;
+constexpr uint8_t kPtraceSyscallInfoSeccomp = 3;
 
-struct ptrace_syscall_info {
-  __u8 op; /* PTRACE_SYSCALL_INFO_* */
-  __u8 pad[3];
-  __u32 arch;
-  __u64 instruction_pointer;
-  __u64 stack_pointer;
+// Mirrors Linux UAPI struct ptrace_syscall_info without depending on
+// <linux/ptrace.h>, which conflicts with <sys/ptrace.h> on some toolchains.
+struct PtraceSyscallInfo {
+  uint8_t op;  // PTRACE_SYSCALL_INFO_*
+  uint8_t pad[3];
+  uint32_t arch;
+  uint64_t instruction_pointer;
+  uint64_t stack_pointer;
   union {
     struct {
-      __u64 nr;
-      __u64 args[6];
+      uint64_t nr;
+      uint64_t args[6];
     } entry;
     struct {
-      __s64 rval;
-      __u8 is_error;
+      int64_t rval;
+      uint8_t is_error;
     } exit;
     struct {
-      __u64 nr;
-      __u64 args[6];
-      __u32 ret_data;
+      uint64_t nr;
+      uint64_t args[6];
+      uint32_t ret_data;
     } seccomp;
   };
 };
-#endif  // defined(SAPI_RISCV64)
+
+static_assert(offsetof(PtraceSyscallInfo, op) == 0);
+static_assert(offsetof(PtraceSyscallInfo, arch) == 4);
+static_assert(offsetof(PtraceSyscallInfo, instruction_pointer) == 8);
+static_assert(offsetof(PtraceSyscallInfo, stack_pointer) == 16);
+static_assert(offsetof(PtraceSyscallInfo, entry) == 24);
+static_assert(offsetof(PtraceSyscallInfo, exit.rval) == 24);
+static_assert(offsetof(PtraceSyscallInfo, exit.is_error) == 32);
+static_assert(offsetof(PtraceSyscallInfo, seccomp.nr) == 24);
+static_assert(offsetof(PtraceSyscallInfo, seccomp.args) == 32);
+static_assert(offsetof(PtraceSyscallInfo, seccomp.ret_data) == 80);
+
+// Minimum byte counts returned by the kernel (offsetofend of the last
+// populated field, which is smaller than sizeof(PtraceSyscallInfo) due to
+// trailing alignment padding).
+constexpr size_t kMinNoneSyscallInfoSize = offsetof(PtraceSyscallInfo, entry);
+constexpr size_t kMinEntrySyscallInfoSize =
+    offsetof(PtraceSyscallInfo, entry.args) +
+    sizeof(decltype(PtraceSyscallInfo::entry)::args);
+constexpr size_t kMinExitSyscallInfoSize =
+    offsetof(PtraceSyscallInfo, exit.is_error) +
+    sizeof(decltype(PtraceSyscallInfo::exit)::is_error);
+constexpr size_t kMinSeccompSyscallInfoSize =
+    offsetof(PtraceSyscallInfo, seccomp.ret_data) +
+    sizeof(decltype(PtraceSyscallInfo::seccomp)::ret_data);
+
+absl::StatusOr<PtraceSyscallInfo> GetPtraceSyscallInfo(pid_t pid) {
+  PtraceSyscallInfo info = {};
+  int64_t ret =
+      ptrace(static_cast<decltype(PTRACE_GETREGSET)>(PTRACE_GET_SYSCALL_INFO),
+             pid, sizeof(info), &info);
+  if (ret < 0) {
+    return absl::ErrnoToStatus(
+        errno,
+        absl::StrCat("ptrace(PTRACE_GET_SYSCALL_INFO, pid=", pid, ") failed"));
+  }
+  const size_t size = static_cast<size_t>(ret);
+  if (size < kMinNoneSyscallInfoSize) {
+    return absl::InternalError(
+        absl::StrCat("ptrace(PTRACE_GET_SYSCALL_INFO, pid=", pid,
+                     ") returned short size: ", size));
+  }
+  if ((info.op == kPtraceSyscallInfoEntry && size < kMinEntrySyscallInfoSize) ||
+      (info.op == kPtraceSyscallInfoExit && size < kMinExitSyscallInfoSize) ||
+      (info.op == kPtraceSyscallInfoSeccomp &&
+       size < kMinSeccompSyscallInfoSize)) {
+    return absl::InternalError(absl::StrCat(
+        "ptrace(PTRACE_GET_SYSCALL_INFO, pid=", pid,
+        ") returned short size=", size, " for op=", static_cast<int>(info.op)));
+  }
+  return info;
+}
+
+}  // namespace
+
+absl::StatusOr<Syscall> Regs::FetchSeccompSyscallInfo(pid_t pid) {
+  ABSL_ASSIGN_OR_RETURN(PtraceSyscallInfo info, GetPtraceSyscallInfo(pid));
+  if (info.op == kPtraceSyscallInfoNone) {
+    return absl::FailedPreconditionError(absl::StrCat(
+        "ptrace(PTRACE_GET_SYSCALL_INFO, pid=", pid,
+        ") is not at a seccomp stop (op=PTRACE_SYSCALL_INFO_NONE)"));
+  }
+  if (info.op != kPtraceSyscallInfoSeccomp) {
+    return absl::InternalError(
+        absl::StrCat("ptrace(PTRACE_GET_SYSCALL_INFO, pid=", pid,
+                     ") returned unexpected op=", static_cast<int>(info.op)));
+  }
+  sapi::cpu::Architecture arch = Syscall::AuditArchToCPUArch(info.arch);
+  Syscall::Args args = {
+      info.seccomp.args[0], info.seccomp.args[1], info.seccomp.args[2],
+      info.seccomp.args[3], info.seccomp.args[4], info.seccomp.args[5],
+  };
+  return Syscall(arch, info.seccomp.nr, args, pid, info.stack_pointer,
+                 info.instruction_pointer);
+}
 
 absl::Status Regs::Fetch() {
 #ifdef SAPI_X86_64
@@ -101,13 +182,7 @@ absl::Status Regs::Fetch() {
     // seccomp stops) and orig_a0 is not in user_regs_struct, so read the first
     // argument from PTRACE_GET_SYSCALL_INFO. Elsewhere, a0 is still valid.
     orig_a0_ = user_regs_.a0;
-    ptrace_syscall_info info = {};
-    if (ptrace(static_cast<decltype(PTRACE_GETREGSET)>(PTRACE_GET_SYSCALL_INFO),
-               pid_, sizeof(info), &info) == -1L) {
-      return absl::ErrnoToStatus(
-          errno, absl::StrCat("ptrace(PTRACE_GET_SYSCALL_INFO, pid=", pid_,
-                              ") failed"));
-    }
+    ABSL_ASSIGN_OR_RETURN(PtraceSyscallInfo info, GetPtraceSyscallInfo(pid_));
     if (info.op == kPtraceSyscallInfoSeccomp) {
       orig_a0_ = info.seccomp.args[0];
     } else if (info.op == kPtraceSyscallInfoEntry) {

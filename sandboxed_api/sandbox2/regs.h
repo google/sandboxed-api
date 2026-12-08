@@ -23,6 +23,7 @@
 #include <cstdint>
 
 #include "absl/status/status.h"
+#include "absl/status/statusor.h"
 #include "sandboxed_api/config.h"
 #include "sandboxed_api/sandbox2/syscall.h"
 
@@ -131,6 +132,12 @@ class Regs {
   };
 
   explicit Regs(pid_t pid) : pid_(pid) {}
+
+  // Fetches seccomp syscall information via PTRACE_GET_SYSCALL_INFO.
+  // Returns FailedPreconditionError if the tracee is no longer stopped at a
+  // seccomp event (PTRACE_SYSCALL_INFO_NONE, e.g., when a fatal signal moved it
+  // into PTRACE_EVENT_EXIT).
+  static absl::StatusOr<Syscall> FetchSeccompSyscallInfo(pid_t pid);
 
   // Copies register values from the process
   absl::Status Fetch();

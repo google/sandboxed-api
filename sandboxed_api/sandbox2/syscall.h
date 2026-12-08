@@ -50,6 +50,9 @@ class Syscall {
   // Returns the host architecture, according to <linux/audit.h>.
   static uint32_t GetHostAuditArch();
 
+  // Converts an <linux/audit.h> AUDIT_ARCH_* value to a CpuArch.
+  static sapi::cpu::Architecture AuditArchToCPUArch(uint32_t arch);
+
   // Returns a description of the architecture.
   static std::string GetArchDescription(sapi::cpu::Architecture arch);
 

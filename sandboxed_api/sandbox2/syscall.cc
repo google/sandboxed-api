@@ -39,9 +39,8 @@
 #endif
 
 namespace sandbox2 {
-namespace {
 
-sapi::cpu::Architecture AuditArchToCPUArch(uint32_t arch) {
+sapi::cpu::Architecture Syscall::AuditArchToCPUArch(uint32_t arch) {
   switch (arch) {
     case AUDIT_ARCH_AARCH64:
       return sapi::cpu::Architecture::kArm64;
@@ -59,7 +58,6 @@ sapi::cpu::Architecture AuditArchToCPUArch(uint32_t arch) {
       return sapi::cpu::Architecture::kUnknown;
   }
 }
-}  // namespace
 
 Syscall::Syscall(pid_t pid, const seccomp_data& data)
     : arch_(AuditArchToCPUArch(data.arch)),
