@@ -385,6 +385,8 @@ void SandboxPool<SandboxT>::Release(std::unique_ptr<PoolEntry> entry) {
   // sandbox pushed back to the idle queue would be handed to the next caller
   // (the queue is LIFO), and every call on it would fail until it reached
   // max_sandbox_reuse. Recycling replaces it right away instead.
+  static_assert(std::is_same_v<decltype(entry->usage_count),
+                               decltype(options_.max_sandbox_reuse)>);
   ++entry->usage_count;
   bool recycle =
       (entry->usage_count >= options_.max_sandbox_reuse) || !IsUsable(*entry);

@@ -36,7 +36,7 @@ namespace sapi::sandbox_pool_internal {
 template <typename SandboxT>
 struct PoolEntry {
   std::unique_ptr<SandboxT> sandbox;
-  int usage_count = 0;
+  size_t usage_count = 0;
 };
 
 // A thread-safe queue with an optional maximum capacity.

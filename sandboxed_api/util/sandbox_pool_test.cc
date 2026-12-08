@@ -614,6 +614,30 @@ TEST(SandboxPoolTest, ReuseLimitHoldsWhenRecycleBacklogIsFull) {
   EXPECT_LE(tracker.max_usage_count(), kMaxSandboxReuse);
 }
 
+TEST(SandboxPoolTest, UnlimitedMaxSandboxReuseReusesSandbox) {
+  constexpr int kAcquisitions = 10;
+
+  SandboxTracker tracker;
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      auto pool,
+      SandboxPool<FakeSandbox>::Create(
+          {
+              .min_sandboxes = 1,
+              .max_sandboxes = 1,
+              .max_sandbox_reuse = std::numeric_limits<size_t>::max(),
+              .max_maintenance_threads = 0,
+          },
+          tracker.Factory(absl::ZeroDuration())));
+
+  for (int i = 0; i < kAcquisitions; ++i) {
+    SAPI_ASSERT_OK_AND_ASSIGN(auto handle, pool->Acquire());
+    handle->Use();
+  }
+
+  EXPECT_EQ(tracker.max_live_count(), 1);
+  EXPECT_EQ(tracker.max_usage_count(), kAcquisitions);
+}
+
 TEST(SandboxPoolTest, BoundedPoolMakesProgressWhenRecyclesAreDropped) {
   constexpr size_t kMaxSandboxes = 4;
 
