@@ -930,7 +930,9 @@ absl::StatusOr<ir::TypeInfo> QualTypeToTypeInfo(clang::QualType type) {
   return info;
 }
 
-ir::BufferBounds AnnotationsToBufferBounds(const Annotations& ann) {
+// Converts the sizing annotation of a buffer, array or struct member to IR
+// buffer bounds. A buffer without a sizing annotation is a single element.
+ir::BufferBounds ToBufferBounds(const ArraySizedByType& size_type) {
   // Strips the optional leading '*' an outparam size is written with, so that
   // "*written_len" and "written_len" both name the sibling parameter.
   auto outparam_name = [](absl::string_view expr) {
@@ -938,44 +940,46 @@ ir::BufferBounds AnnotationsToBufferBounds(const Annotations& ann) {
         absl::StripPrefix(absl::StripAsciiWhitespace(expr), "*")));
   };
 
-  ir::BufferBounds bounds = ir::bounds::Singleton{};
-  std::visit(
+  return std::visit(
       absl::Overload{
-          [&](const std::monostate&) {},
-          [&](const ElemSizedBy& elem) {
+          [](const std::monostate&) -> ir::BufferBounds {
+            return ir::bounds::Singleton{};
+          },
+          [&](const ElemSizedBy& elem) -> ir::BufferBounds {
             if (elem.sized_by_outparam_data) {
-              bounds = ir::bounds::ElemSizedByOutparam{
+              return ir::bounds::ElemSizedByOutparam{
                   .outparam_name = outparam_name(elem.expr),
                   .capacity_expr = elem.sized_by_outparam_data->capacity_expr,
               };
-            } else {
-              bounds = ir::bounds::ElemCount{.size_expr = elem.expr};
             }
+            return ir::bounds::ElemCount{.size_expr = elem.expr};
           },
-          [&](const ByteSizedBy& byte) {
+          [&](const ByteSizedBy& byte) -> ir::BufferBounds {
             if (byte.sized_by_outparam_data) {
-              bounds = ir::bounds::ByteSizedByOutparam{
+              return ir::bounds::ByteSizedByOutparam{
                   .outparam_name = outparam_name(byte.expr),
                   .capacity_expr = byte.sized_by_outparam_data->capacity_expr,
               };
-            } else {
-              bounds = ir::bounds::ByteCount{.size_expr = byte.expr};
             }
+            return ir::bounds::ByteCount{.size_expr = byte.expr};
           },
-          [&](const SizedByBinding& binding) {
-            bounds = ir::bounds::SizedByBinding{
+          [](const SizedByBinding& binding) -> ir::BufferBounds {
+            return ir::bounds::SizedByBinding{
                 .context_expr = binding.context,
                 .binding_name = binding.binding_expr,
                 .is_elem_sized = binding.is_elem_sized,
             };
           },
-          [&](const NullTerminated&) { bounds = ir::bounds::NullTerminated{}; },
+          [](const NullTerminated&) -> ir::BufferBounds {
+            return ir::bounds::NullTerminated{};
+          },
       },
-      ann.size_type);
-  return bounds;
+      size_type);
 }
 
-ir::LifetimePolicy AnnotationsToLifetimePolicy(const Annotations& ann) {
+// Converts a lifetime annotation to the IR lifetime policy. A pointer
+// without a lifetime annotation is valid for the duration of the call.
+ir::LifetimePolicy ToLifetimePolicy(const PointerLifetime& lifetime) {
   return std::visit(
       absl::Overload{
           [](const std::monostate&) -> ir::LifetimePolicy {
@@ -1003,7 +1007,7 @@ ir::LifetimePolicy AnnotationsToLifetimePolicy(const Annotations& ann) {
             return ir::lifetime::ScopedCall{};
           },
       },
-      ann.lifetime);
+      lifetime);
 }
 
 // Validates the annotations of a `SANDBOX_NULL_TERMINATED` pointer: the
@@ -1852,6 +1856,534 @@ absl::Status ValidateBufferPointeeType(absl::string_view name,
   return absl::OkStatus();
 }
 
+// Builds the payload for a pointer to a synchronized struct or struct array:
+// the explicit or inferred member syncs, the struct callback fields, and the
+// pointer fields that are scrubbed because no annotation covers them. Moves
+// out of `ann.context_bound`.
+absl::StatusOr<ir::StructSyncParam> BuildStructSyncParam(
+    absl::string_view name, clang::QualType type, Annotations& ann,
+    std::vector<ir::StructCallbackField> struct_callbacks,
+    const ConversionContext& conv_ctx) {
+  if (HasSizedByOutparam(ann.size_type)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "argument $0: sized_by_outparam is not supported on arrays of "
+        "synchronized structs",
+        name));
+  }
+  // Unlike a plain buffer, a synchronized struct has no defensible default
+  // direction: guessing kIn would silently drop the write-back of the
+  // synchronized members, which is the whole point of the annotation. Every
+  // path that reaches here already requires the direction to be spelled out
+  // (see the buffer-pointer check and the callback parameter check above),
+  // so this is a backstop that keeps the requirement local and explicit.
+  if (!ann.ptr_dir.has_value()) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "argument $0: struct_sync requires an explicit pointer direction",
+        name));
+  }
+  ir::StructSyncParam sync_param{
+      .direction = *ann.ptr_dir,
+      .callbacks = std::move(struct_callbacks),
+      .is_shallow = ann.shallow_struct_sync,
+      .array_bounds = ToBufferBounds(ann.size_type),
+      .context_bound = std::move(ann.context_bound),
+  };
+  const clang::RecordDecl* top_record =
+      type->isPointerType() ? type->getPointeeType()->getAsRecordDecl()
+                            : nullptr;
+
+  sync_param.members.reserve(ann.struct_sync.size());
+  for (const auto& sync : ann.struct_sync) {
+    std::optional<ast::AccessPathParts> parts =
+        ast::SplitAccessPath(sync.access_path);
+    if (!parts.has_value()) {
+      return absl::InvalidArgumentError(
+          absl::Substitute("struct_sync access path format $0 is not supported",
+                           sync.access_path));
+    }
+    ir::StructMemberSync ir_sync{
+        .member_name = std::string(parts->member_name),
+        .parent_prefix = std::string(parts->parent_prefix),
+        .direction = sync.ptr_dir,
+        .context_bound = sync.context_bound,
+        .lifetime = ToLifetimePolicy(sync.lifetime),
+    };
+
+    const std::string top_arrow = absl::StrCat(name, "->");
+    absl::string_view nested_chain = ir_sync.parent_prefix;
+    if (!absl::ConsumePrefix(&nested_chain, top_arrow)) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "argument $0: struct_sync access path '$1' must start with '$0->'",
+          name, sync.access_path));
+    }
+
+    const clang::RecordDecl* owner_record = top_record;
+    if (owner_record != nullptr && owner_record->getDefinition() != nullptr) {
+      owner_record = owner_record->getDefinition();
+    }
+    // Union arms share storage, so synchronizing a pointer inside any union
+    // along the access path lets another arm alias or corrupt the pointer.
+    if (owner_record != nullptr && owner_record->isUnion()) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "struct_sync access path $0: members inside unions cannot be "
+          "synchronized",
+          sync.access_path));
+    }
+    while (!nested_chain.empty() && owner_record != nullptr) {
+      size_t dot_pos = nested_chain.find('.');
+      if (dot_pos == absl::string_view::npos) {
+        break;
+      }
+      absl::string_view step_field = nested_chain.substr(0, dot_pos);
+      nested_chain.remove_prefix(dot_pos + 1);
+      const clang::RecordDecl* next_record = nullptr;
+      for (const clang::FieldDecl* f : owner_record->fields()) {
+        if (absl::string_view(f->getName().data(), f->getName().size()) ==
+            step_field) {
+          next_record = f->getType()->getAsRecordDecl();
+          if (next_record != nullptr &&
+              next_record->getDefinition() != nullptr) {
+            next_record = next_record->getDefinition();
+          }
+          break;
+        }
+      }
+      if (next_record == nullptr) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: field '$1' of '$2' is missing or not "
+            "a struct",
+            sync.access_path, step_field, owner_record->getNameAsString()));
+      }
+      if (next_record->isUnion()) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: field '$1' of '$2' is a union; "
+            "members inside unions cannot be synchronized",
+            sync.access_path, step_field, owner_record->getNameAsString()));
+      }
+      owner_record = next_record;
+    }
+
+    const clang::FieldDecl* synced_field = nullptr;
+    if (owner_record != nullptr && owner_record->getDefinition() != nullptr) {
+      for (const clang::FieldDecl* f : owner_record->fields()) {
+        if (absl::string_view(f->getName().data(), f->getName().size()) ==
+            ir_sync.member_name) {
+          synced_field = f;
+          break;
+        }
+      }
+      if (synced_field == nullptr) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: struct '$1' has no member '$2'",
+            sync.access_path, owner_record->getNameAsString(),
+            ir_sync.member_name));
+      }
+    }
+
+    if (owner_record != nullptr) {
+      if (const RecordAnnotations* rec_ann =
+              conv_ctx.FindRecord(*owner_record)) {
+        if (const DataMemberAnnotations* member_ann =
+                rec_ann->FindMember(ir_sync.member_name)) {
+          ir_sync.bounds = ToBufferBounds(member_ann->size_type);
+          std::string size_expr_prefix = ir_sync.parent_prefix;
+          if (!std::holds_alternative<std::monostate>(ann.size_type)) {
+            absl::string_view nested_prefix = ir_sync.parent_prefix;
+            absl::ConsumePrefix(&nested_prefix, top_arrow);
+            size_expr_prefix =
+                absl::Substitute("$0[sapi_i].$1", name, nested_prefix);
+          }
+          if (auto* elem =
+                  std::get_if<ir::bounds::ElemCount>(&ir_sync.bounds)) {
+            elem->size_expr = ast::PrefixStructMemberSizeExpr(
+                *owner_record, size_expr_prefix, elem->size_expr);
+          } else if (auto* byte =
+                         std::get_if<ir::bounds::ByteCount>(&ir_sync.bounds)) {
+            byte->size_expr = ast::PrefixStructMemberSizeExpr(
+                *owner_record, size_expr_prefix, byte->size_expr);
+          } else if (auto* binding = std::get_if<ir::bounds::SizedByBinding>(
+                         &ir_sync.bounds)) {
+            binding->context_expr = ast::PrefixStructMemberSizeExpr(
+                *owner_record, size_expr_prefix, binding->context_expr);
+            binding->binding_name = ast::PrefixStructMemberBindingExpr(
+                *owner_record, size_expr_prefix, binding->binding_name);
+          } else if (std::holds_alternative<ir::bounds::NullTerminated>(
+                         ir_sync.bounds) &&
+                     synced_field != nullptr) {
+            clang::QualType ftype = synced_field->getType();
+            const bool is_const_struct_in =
+                ir_sync.direction == PointerDir::kIn &&
+                ftype->isPointerType() &&
+                ftype->getPointeeType()->isRecordType() &&
+                ftype->getPointeeType().isConstQualified();
+            if (!ftype->isPointerType() ||
+                !(IsIntegerOrEnumType(ftype->getPointeeType()) ||
+                  is_const_struct_in)) {
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "struct_sync access path $0: null_terminated member must "
+                  "point to an integer, enum, or const struct type",
+                  sync.access_path));
+            }
+            if (ir_sync.direction == PointerDir::kInOut &&
+                ftype->getPointeeType().isConstQualified()) {
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "struct_sync access path $0: inout_ptr null_terminated "
+                  "member cannot have a const pointee",
+                  sync.access_path));
+            }
+          }
+          if (std::holds_alternative<MallocLifetime>(member_ann->lifetime) &&
+              sync_param.direction != PointerDir::kIn &&
+              ir_sync.direction != PointerDir::kIn) {
+            ir_sync.lifetime = ir::lifetime::Malloc{};
+          }
+        }
+      }
+    }
+    if (synced_field != nullptr &&
+        ir_sync.direction != PointerDir::kSandboxOpaque) {
+      clang::QualType ftype = synced_field->getType();
+      if (!ftype->isPointerType() || ftype->isFunctionPointerType()) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: member '$1' of '$2' must be a data "
+            "pointer",
+            sync.access_path, ir_sync.member_name,
+            owner_record->getNameAsString()));
+      }
+      const auto* binding_bounds =
+          std::get_if<ir::bounds::SizedByBinding>(&ir_sync.bounds);
+      const bool is_void_byte_sized =
+          ftype->getPointeeType()->isVoidType() &&
+          (std::holds_alternative<ir::bounds::ByteCount>(ir_sync.bounds) ||
+           (binding_bounds != nullptr && !binding_bounds->is_elem_sized));
+      if (!is_void_byte_sized) {
+        std::string pointee_reason;
+        if (!IsDeeplyTriviallyCopyableType(synced_field->getASTContext(),
+                                           ftype->getPointeeType(), conv_ctx,
+                                           &pointee_reason,
+                                           /*in_array=*/true)) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "struct_sync access path $0 has unsupported pointee type: $1",
+              sync.access_path, pointee_reason));
+        }
+      }
+      if (const clang::RecordDecl* pointee_record =
+              ftype->getPointeeType()
+                  ->getBaseElementTypeUnsafe()
+                  ->getAsRecordDecl();
+          pointee_record != nullptr) {
+        ir_sync.has_sandbox_opaque_fields =
+            HasSandboxOpaqueField(*pointee_record, conv_ctx);
+      }
+    }
+    if (std::holds_alternative<ir::lifetime::Malloc>(ir_sync.lifetime)) {
+      if (sync_param.direction == PointerDir::kIn ||
+          ir_sync.direction != PointerDir::kOut) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: lifetime_malloc requires out_ptr "
+            "member direction on a non-in_ptr struct",
+            sync.access_path));
+      }
+      if (ir_sync.context_bound.copy_from_and_bind.has_value() ||
+          ir_sync.context_bound.retain_and_bind.has_value()) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: lifetime_malloc cannot be combined "
+            "with retain_and_bind or copy_from_and_bind_out_ptr",
+            sync.access_path));
+      }
+      if (std::holds_alternative<ir::bounds::SizedByBinding>(ir_sync.bounds)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: lifetime_malloc cannot be combined "
+            "with sized_by_binding or elem_sized_by_binding, because the "
+            "binding context would come from sandboxee-written fields",
+            sync.access_path));
+      }
+    }
+    if (std::holds_alternative<ir::bounds::NullTerminated>(ir_sync.bounds)) {
+      if (ir_sync.context_bound.retain_and_bind.has_value()) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: cannot combine retain_and_bind with "
+            "null_terminated",
+            sync.access_path));
+      }
+      if (ir_sync.direction == PointerDir::kOut &&
+          !std::holds_alternative<ir::lifetime::Malloc>(ir_sync.lifetime)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "struct_sync access path $0: null_terminated output member "
+            "requires a lifetime annotation",
+            sync.access_path));
+      }
+    }
+    sync_param.members.push_back(std::move(ir_sync));
+  }
+
+  if (const clang::RecordDecl* top_def =
+          (top_record != nullptr) ? top_record->getDefinition() : nullptr;
+      top_def != nullptr) {
+    sync_param.has_sandbox_opaque_fields =
+        HasSandboxOpaqueField(*top_def, conv_ctx);
+    absl::flat_hash_set<std::string> covered_paths;
+    const std::string top_arrow = absl::StrCat(name, "->");
+    for (const ir::StructMemberSync& m : sync_param.members) {
+      absl::string_view nested = m.parent_prefix;
+      absl::ConsumePrefix(&nested, top_arrow);
+      std::string rel_path = absl::StrCat(nested, m.member_name);
+      // Only paths through the struct value itself (not through a member
+      // pointer) can be zeroed in the staging copy.
+      if (m.direction == PointerDir::kSandboxOpaque &&
+          !absl::StrContains(nested, "->")) {
+        sync_param.sandbox_opaque_paths.push_back(rel_path);
+      }
+      covered_paths.insert(std::move(rel_path));
+    }
+    for (const ir::StructCallbackField& cb : sync_param.callbacks) {
+      covered_paths.insert(cb.member_name);
+    }
+    // First `SANDBOX_OPAQUE_PTR` field that generated code cannot name.
+    std::string unnameable_opaque_field;
+
+    auto collect_unsynced_ptrs =
+        [&](auto& self, const clang::RecordDecl& cur_rec,
+            absl::string_view prefix, absl::string_view object_prefix,
+            absl::flat_hash_set<const clang::CXXRecordDecl*>& visited_bases,
+            bool in_array, bool in_union, bool enclosing_const,
+            bool enclosing_non_public, absl::string_view unnameable_base,
+            absl::string_view ambiguous_base) -> absl::Status {
+      const RecordAnnotations* rec_ann = conv_ctx.FindRecord(cur_rec);
+      std::string bad_union_field;
+      if (cur_rec.isUnion() &&
+          HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "pointer argument $0: union '$1' field $2 cannot carry "
+            "synchronized buffer, malloc, or callback annotations",
+            name, cur_rec.getNameAsString(), bad_union_field));
+      }
+      // Inherited fields are copied with the struct like its own fields, so
+      // they are scrubbed too. Their paths name the base class (for example
+      // `p->::ns::Base::field`), which also reaches a field that a field of
+      // the derived class hides. `object_prefix` tracks the enclosing `.`
+      // member subobject (empty at the top-level struct) so multi-level
+      // linear bases emit `::GrandBase::field` rather than nesting base
+      // qualifiers, while `visited_bases` detects repeated non-virtual
+      // diamond bases within the same class hierarchy.
+      if (const auto* cxx_rec =
+              llvm::dyn_cast<clang::CXXRecordDecl>(&cur_rec)) {
+        for (const clang::CXXBaseSpecifier& base : cxx_rec->bases()) {
+          const clang::CXXRecordDecl* base_def =
+              base.getType()->getAsCXXRecordDecl();
+          if (base_def != nullptr) {
+            base_def = base_def->getDefinition();
+          }
+          if (base_def == nullptr || base.isVirtual()) {
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0: base '$1' of '$2' is $3", name,
+                base.getType().getAsString(), cur_rec.getNameAsString(),
+                base_def == nullptr ? "incomplete" : "virtual"));
+          }
+          const clang::ASTContext& ast_ctx = base_def->getASTContext();
+          const clang::QualType base_type =
+              base.getType().getCanonicalType().getUnqualifiedType();
+          clang::PrintingPolicy policy(ast_ctx.getLangOpts());
+          policy.SuppressTagKeyword = true;
+          // LLVM 21 renamed `PrintCanonicalTypes` to `PrintAsCanonical`. OSS
+          // builds support LLVM 18+ under C++20, so select the active field
+          // with a dependent `requires` check.
+          [](auto& printing_policy) {
+            if constexpr (requires {
+                            printing_policy.PrintAsCanonical = true;
+                          }) {
+              printing_policy.PrintAsCanonical = true;
+            } else {
+              printing_policy.PrintCanonicalTypes = true;
+            }
+          }(policy);
+          policy.FullyQualifiedName = true;
+          policy.UsePreferredNames = false;
+          const std::string base_name = base_type.getAsString(policy);
+          const std::string next_unnameable_base =
+              !unnameable_base.empty()
+                  ? std::string(unnameable_base)
+                  : (IsExternallyNameableType(ast_ctx, base_type)
+                         ? std::string()
+                         : base_name);
+          const bool is_repeated_base =
+              !visited_bases.insert(base_def->getCanonicalDecl()).second;
+          const std::string next_ambiguous_base =
+              !ambiguous_base.empty()
+                  ? std::string(ambiguous_base)
+                  : (is_repeated_base ? base_name : std::string());
+          ABSL_RETURN_IF_ERROR(self(
+              self, *base_def,
+              absl::StrCat(object_prefix, "::", base_name, "::"), object_prefix,
+              visited_bases, in_array, in_union, enclosing_const,
+              enclosing_non_public ||
+                  base.getAccessSpecifier() != clang::AS_public,
+              next_unnameable_base, next_ambiguous_base));
+        }
+      }
+      for (const clang::FieldDecl* field : cur_rec.fields()) {
+        const bool field_non_public =
+            enclosing_non_public || (field->getAccess() != clang::AS_public);
+        clang::QualType ftype = field->getType();
+        const bool field_in_array = in_array || ftype->isArrayType();
+        clang::QualType elem_type =
+            field->getASTContext().getBaseElementType(ftype);
+        const bool field_const = enclosing_const || ftype.isConstQualified() ||
+                                 elem_type.isConstQualified();
+
+        if (field->isAnonymousStructOrUnion() ||
+            (field->getName().empty() &&
+             elem_type->getAsRecordDecl() != nullptr)) {
+          const clang::RecordDecl* anon_rec = elem_type->getAsRecordDecl();
+          const clang::RecordDecl* anon_def =
+              anon_rec != nullptr ? anon_rec->getDefinition() : nullptr;
+          if (anon_def != nullptr) {
+            ABSL_RETURN_IF_ERROR(
+                self(self, *anon_def, prefix, object_prefix, visited_bases,
+                     field_in_array,
+                     in_union || cur_rec.isUnion() || anon_def->isUnion(),
+                     field_const, field_non_public, unnameable_base,
+                     ambiguous_base));
+          }
+          continue;
+        }
+
+        std::string rel_path = absl::StrCat(prefix, field->getNameAsString());
+        // The generated code cannot set a reference to nullptr, so the struct
+        // copy would send the host address of a reference field to the
+        // sandboxee. Reject reference fields, also SANDBOX_OPAQUE_PTR ones.
+        if (ftype->isReferenceType()) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "pointer argument $0: field '$1' has reference type '$2', "
+              "which cannot be scrubbed; structs with reference fields "
+              "cannot be synchronized",
+              name, rel_path, ftype.getAsString()));
+        }
+        const DataMemberAnnotations* member_ann =
+            rec_ann != nullptr ? rec_ann->FindMember(field->getName())
+                               : nullptr;
+        if (member_ann != nullptr &&
+            member_ann->ptr_dir == PointerDir::kSandboxOpaque) {
+          if (covered_paths.contains(rel_path)) {
+            continue;
+          }
+          if (!field_non_public && !field_const && !field_in_array &&
+              !in_union && !cur_rec.isUnion() && ambiguous_base.empty() &&
+              unnameable_base.empty()) {
+            sync_param.sandbox_opaque_paths.push_back(std::move(rel_path));
+          } else if (unnameable_opaque_field.empty()) {
+            unnameable_opaque_field = std::move(rel_path);
+          }
+          continue;
+        }
+        if (covered_paths.contains(rel_path)) {
+          if (in_union || cur_rec.isUnion()) {
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0: union field '$1' cannot be synchronized "
+                "or carry a callback typedef",
+                name, rel_path));
+          }
+          continue;
+        }
+
+        if (elem_type->isPointerType() || elem_type->isMemberPointerType()) {
+          if (in_union || cur_rec.isUnion()) {
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0: union field '$1' has non-opaque pointer "
+                "or member-pointer type '$2'; annotate it with "
+                "SANDBOX_OPAQUE_PTR if raw scalar/address copy is intended",
+                name, rel_path, elem_type.getAsString()));
+          }
+          if (!ambiguous_base.empty()) {
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0: unsynced pointer field '$1' in "
+                "ambiguous repeated base '$2' of '$3' cannot be scrubbed; "
+                "annotate the field with SANDBOX_OPAQUE_PTR",
+                name, rel_path, ambiguous_base, top_def->getNameAsString()));
+          }
+          if (!unnameable_base.empty()) {
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0: unsynced pointer field '$1' in base "
+                "'$2' of '$3' without external linkage cannot be named in "
+                "generated code to scrub it; move the base out of any "
+                "anonymous namespace or local/private scope, or annotate the "
+                "field with SANDBOX_OPAQUE_PTR",
+                name, field->getNameAsString(), unnameable_base,
+                top_def->getNameAsString()));
+          }
+          if ((elem_type->isFunctionPointerType() ||
+               elem_type->isMemberPointerType()) &&
+              !ann.shallow_struct_sync) {
+            // Callback typedefs are only translated on the record's own
+            // fields, so they are no option for inherited fields.
+            const bool inherited = absl::StrContains(prefix, "::");
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0: unsynced $1function or member pointer "
+                "field '$2' in '$3'; use $4SANDBOX_OPAQUE_PTR, or "
+                "SANDBOX_SHALLOW_SYNC",
+                name, inherited ? "inherited " : "", rel_path,
+                top_def->getNameAsString(),
+                inherited ? "" : "a callback typedef, "));
+          }
+          if (field_non_public || field_const || field_in_array) {
+            const char* why = field_non_public ? "non-public"
+                              : field_const    ? "const-qualified"
+                                               : "inside an array";
+            return absl::InvalidArgumentError(absl::Substitute(
+                "pointer argument $0: unsynced pointer field '$1' is $2 and "
+                "cannot be scrubbed; annotate it with SANDBOX_OPAQUE_PTR or "
+                "synchronize it",
+                name, rel_path, why));
+          }
+          sync_param.unsynced_pointer_paths.push_back(std::move(rel_path));
+        } else if (const clang::RecordDecl* nested_rec =
+                       elem_type->getAsRecordDecl()) {
+          if (const clang::RecordDecl* nested_def =
+                  nested_rec->getDefinition()) {
+            const std::string nested_prefix = absl::StrCat(rel_path, ".");
+            absl::flat_hash_set<const clang::CXXRecordDecl*>
+                nested_visited_bases;
+            ABSL_RETURN_IF_ERROR(
+                self(self, *nested_def, nested_prefix, nested_prefix,
+                     nested_visited_bases, field_in_array,
+                     in_union || cur_rec.isUnion() || nested_def->isUnion(),
+                     field_const, field_non_public, unnameable_base,
+                     ambiguous_base));
+          }
+        }
+      }
+      return absl::OkStatus();
+    };
+    absl::flat_hash_set<const clang::CXXRecordDecl*> top_visited_bases;
+    ABSL_RETURN_IF_ERROR(collect_unsynced_ptrs(
+        collect_unsynced_ptrs, *top_def, /*prefix=*/"", /*object_prefix=*/"",
+        top_visited_bases, /*in_array=*/false,
+        /*in_union=*/top_def->isUnion(), /*enclosing_const=*/false,
+        /*enclosing_non_public=*/false, /*unnameable_base=*/"",
+        /*ambiguous_base=*/""));
+    // An `out_ptr` struct with caller-allocated member buffers starts as a
+    // copy of the caller's struct, and generated code zeroes its
+    // `SANDBOX_OPAQUE_PTR` fields by name (see `sandbox_opaque_paths`).
+    const bool has_caller_buffers = std::any_of(
+        sync_param.members.begin(), sync_param.members.end(),
+        [](const ir::StructMemberSync& m) {
+          return m.direction != PointerDir::kSandboxOpaque &&
+                 !std::holds_alternative<ir::lifetime::Malloc>(m.lifetime);
+        });
+    if (sync_param.direction == PointerDir::kOut && has_caller_buffers &&
+        !unnameable_opaque_field.empty()) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "pointer argument $0: SANDBOX_OPAQUE_PTR field '$1' of an out_ptr "
+          "struct with caller-allocated member buffers cannot be zeroed "
+          "before the call, because generated code cannot name it (it is "
+          "non-public, const, in an array or a union, or in an unnameable or "
+          "repeated base); use inout_ptr or make the field nameable",
+          name, unnameable_opaque_field));
+    }
+  }
+  return sync_param;
+}
+
 absl::StatusOr<ir::Parameter> ConvertParameterToIR(
     absl::string_view name, clang::QualType type, const ParamSource& source,
     const ConversionContext& conv_ctx) {
@@ -2135,7 +2667,7 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
       ann.ptr_dir == PointerDir::kHostOpaque) {
     ir_param.payload = ir::OpaquePointerParam{
         .direction = *ann.ptr_dir,
-        .lifetime = AnnotationsToLifetimePolicy(ann),
+        .lifetime = ToLifetimePolicy(ann.lifetime),
         .context_bound = std::move(ann.context_bound),
     };
     return ir_param;
@@ -2275,539 +2807,10 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
   }
   if (!ann.struct_sync.empty() || ann.shallow_struct_sync ||
       !struct_callbacks.empty()) {
-    if (HasSizedByOutparam(ann.size_type)) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "argument $0: sized_by_outparam is not supported on arrays of "
-          "synchronized structs",
-          name));
-    }
-    // Unlike a plain buffer, a synchronized struct has no defensible default
-    // direction: guessing kIn would silently drop the write-back of the
-    // synchronized members, which is the whole point of the annotation. Every
-    // path that reaches here already requires the direction to be spelled out
-    // (see the buffer-pointer check and the callback parameter check above),
-    // so this is a backstop that keeps the requirement local and explicit.
-    if (!ann.ptr_dir.has_value()) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "argument $0: struct_sync requires an explicit pointer direction",
-          name));
-    }
-    ir::StructSyncParam sync_param{
-        .direction = *ann.ptr_dir,
-        .callbacks = std::move(struct_callbacks),
-        .is_shallow = ann.shallow_struct_sync,
-        .array_bounds = AnnotationsToBufferBounds(ann),
-        .context_bound = std::move(ann.context_bound),
-    };
-    const clang::RecordDecl* top_record =
-        type->isPointerType() ? type->getPointeeType()->getAsRecordDecl()
-                              : nullptr;
-
-    sync_param.members.reserve(ann.struct_sync.size());
-    for (const auto& sync : ann.struct_sync) {
-      std::optional<ast::AccessPathParts> parts =
-          ast::SplitAccessPath(sync.access_path);
-      if (!parts.has_value()) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "struct_sync access path format $0 is not supported",
-            sync.access_path));
-      }
-      Annotations sync_a;
-      sync_a.lifetime = sync.lifetime;
-      ir::StructMemberSync ir_sync{
-          .member_name = std::string(parts->member_name),
-          .parent_prefix = std::string(parts->parent_prefix),
-          .direction = sync.ptr_dir,
-          .context_bound = sync.context_bound,
-          .lifetime = AnnotationsToLifetimePolicy(sync_a),
-      };
-      const std::string top_arrow = absl::StrCat(name, "->");
-      absl::string_view nested_chain = ir_sync.parent_prefix;
-      if (!absl::ConsumePrefix(&nested_chain, top_arrow)) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "argument $0: struct_sync access path '$1' must start with '$0->'",
-            name, sync.access_path));
-      }
-      const clang::RecordDecl* owner_record = top_record;
-      if (owner_record != nullptr && owner_record->getDefinition() != nullptr) {
-        owner_record = owner_record->getDefinition();
-      }
-      // Union arms share storage, so synchronizing a pointer inside any union
-      // along the access path lets another arm alias or corrupt the pointer.
-      if (owner_record != nullptr && owner_record->isUnion()) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "struct_sync access path $0: members inside unions cannot be "
-            "synchronized",
-            sync.access_path));
-      }
-      while (!nested_chain.empty() && owner_record != nullptr) {
-        size_t dot_pos = nested_chain.find('.');
-        if (dot_pos == absl::string_view::npos) {
-          break;
-        }
-        absl::string_view step_field = nested_chain.substr(0, dot_pos);
-        nested_chain.remove_prefix(dot_pos + 1);
-        const clang::RecordDecl* next_record = nullptr;
-        for (const clang::FieldDecl* f : owner_record->fields()) {
-          if (absl::string_view(f->getName().data(), f->getName().size()) ==
-              step_field) {
-            next_record = f->getType()->getAsRecordDecl();
-            if (next_record != nullptr &&
-                next_record->getDefinition() != nullptr) {
-              next_record = next_record->getDefinition();
-            }
-            break;
-          }
-        }
-        if (next_record == nullptr) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: field '$1' of '$2' is missing or "
-              "not a struct",
-              sync.access_path, step_field, owner_record->getNameAsString()));
-        }
-        if (next_record->isUnion()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: field '$1' of '$2' is a union; "
-              "members inside unions cannot be synchronized",
-              sync.access_path, step_field, owner_record->getNameAsString()));
-        }
-        owner_record = next_record;
-      }
-      const clang::FieldDecl* synced_field = nullptr;
-      if (owner_record != nullptr && owner_record->getDefinition() != nullptr) {
-        for (const clang::FieldDecl* f : owner_record->fields()) {
-          if (absl::string_view(f->getName().data(), f->getName().size()) ==
-              ir_sync.member_name) {
-            synced_field = f;
-            break;
-          }
-        }
-        if (synced_field == nullptr) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: struct '$1' has no member '$2'",
-              sync.access_path, owner_record->getNameAsString(),
-              ir_sync.member_name));
-        }
-      }
-      const RecordAnnotations* rec_ann =
-          owner_record != nullptr ? conv_ctx.FindRecord(*owner_record)
-                                  : nullptr;
-      if (rec_ann != nullptr) {
-        for (const auto& member_ann : rec_ann->member_annotations) {
-          if (member_ann.name == ir_sync.member_name) {
-            Annotations member_a;
-            member_a.size_type = member_ann.size_type;
-            ir_sync.bounds = AnnotationsToBufferBounds(member_a);
-            if (owner_record != nullptr) {
-              std::string size_expr_prefix = ir_sync.parent_prefix;
-              if (!std::holds_alternative<std::monostate>(ann.size_type)) {
-                absl::string_view nested_prefix = ir_sync.parent_prefix;
-                absl::ConsumePrefix(&nested_prefix, absl::StrCat(name, "->"));
-                size_expr_prefix =
-                    absl::Substitute("$0[sapi_i].$1", name, nested_prefix);
-              }
-              if (auto* elem =
-                      std::get_if<ir::bounds::ElemCount>(&ir_sync.bounds)) {
-                elem->size_expr = ast::PrefixStructMemberSizeExpr(
-                    *owner_record, size_expr_prefix, elem->size_expr);
-              } else if (auto* byte = std::get_if<ir::bounds::ByteCount>(
-                             &ir_sync.bounds)) {
-                byte->size_expr = ast::PrefixStructMemberSizeExpr(
-                    *owner_record, size_expr_prefix, byte->size_expr);
-              } else if (auto* binding =
-                             std::get_if<ir::bounds::SizedByBinding>(
-                                 &ir_sync.bounds)) {
-                binding->context_expr = ast::PrefixStructMemberSizeExpr(
-                    *owner_record, size_expr_prefix, binding->context_expr);
-                binding->binding_name = ast::PrefixStructMemberBindingExpr(
-                    *owner_record, size_expr_prefix, binding->binding_name);
-              } else if (std::holds_alternative<ir::bounds::NullTerminated>(
-                             ir_sync.bounds) &&
-                         synced_field != nullptr) {
-                clang::QualType ftype = synced_field->getType();
-                const bool is_const_struct_in =
-                    ir_sync.direction == PointerDir::kIn &&
-                    ftype->isPointerType() &&
-                    ftype->getPointeeType()->isRecordType() &&
-                    ftype->getPointeeType().isConstQualified();
-                if (!ftype->isPointerType() ||
-                    !(IsIntegerOrEnumType(ftype->getPointeeType()) ||
-                      is_const_struct_in)) {
-                  return absl::InvalidArgumentError(absl::Substitute(
-                      "struct_sync access path $0: null_terminated member "
-                      "must point to an integer, enum, or const struct type",
-                      sync.access_path));
-                }
-                if (ir_sync.direction == PointerDir::kInOut &&
-                    ftype->getPointeeType().isConstQualified()) {
-                  return absl::InvalidArgumentError(absl::Substitute(
-                      "struct_sync access path $0: inout_ptr null_terminated "
-                      "member cannot have a const pointee",
-                      sync.access_path));
-                }
-              }
-            }
-            if (std::holds_alternative<MallocLifetime>(member_ann.lifetime) &&
-                sync_param.direction != PointerDir::kIn &&
-                ir_sync.direction != PointerDir::kIn) {
-              ir_sync.lifetime = ir::lifetime::Malloc{};
-            }
-            break;
-          }
-        }
-      }
-      if (synced_field != nullptr &&
-          ir_sync.direction != PointerDir::kSandboxOpaque) {
-        clang::QualType ftype = synced_field->getType();
-        if (!ftype->isPointerType() || ftype->isFunctionPointerType()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: member '$1' of '$2' must be a data "
-              "pointer",
-              sync.access_path, ir_sync.member_name,
-              owner_record->getNameAsString()));
-        }
-        const auto* binding_bounds =
-            std::get_if<ir::bounds::SizedByBinding>(&ir_sync.bounds);
-        const bool is_void_byte_sized =
-            ftype->getPointeeType()->isVoidType() &&
-            (std::holds_alternative<ir::bounds::ByteCount>(ir_sync.bounds) ||
-             (binding_bounds != nullptr && !binding_bounds->is_elem_sized));
-        if (!is_void_byte_sized) {
-          std::string pointee_reason;
-          if (!IsDeeplyTriviallyCopyableType(synced_field->getASTContext(),
-                                             ftype->getPointeeType(), conv_ctx,
-                                             &pointee_reason,
-                                             /*in_array=*/true)) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "struct_sync access path $0 has unsupported pointee type: $1",
-                sync.access_path, pointee_reason));
-          }
-        }
-        if (const clang::RecordDecl* pointee_record =
-                ftype->getPointeeType()
-                    ->getBaseElementTypeUnsafe()
-                    ->getAsRecordDecl();
-            pointee_record != nullptr) {
-          ir_sync.has_sandbox_opaque_fields =
-              HasSandboxOpaqueField(*pointee_record, conv_ctx);
-        }
-      }
-      if (std::holds_alternative<ir::lifetime::Malloc>(ir_sync.lifetime)) {
-        if (sync_param.direction == PointerDir::kIn ||
-            ir_sync.direction != PointerDir::kOut) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: lifetime_malloc requires out_ptr "
-              "member direction on a non-in_ptr struct",
-              sync.access_path));
-        }
-        if (ir_sync.context_bound.copy_from_and_bind.has_value() ||
-            ir_sync.context_bound.retain_and_bind.has_value()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: lifetime_malloc cannot be combined "
-              "with retain_and_bind or copy_from_and_bind_out_ptr",
-              sync.access_path));
-        }
-        if (std::holds_alternative<ir::bounds::SizedByBinding>(
-                ir_sync.bounds)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: lifetime_malloc cannot be combined "
-              "with sized_by_binding or elem_sized_by_binding, because the "
-              "binding context would come from sandboxee-written fields",
-              sync.access_path));
-        }
-      }
-      if (std::holds_alternative<ir::bounds::NullTerminated>(ir_sync.bounds)) {
-        if (ir_sync.context_bound.retain_and_bind.has_value()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: cannot combine retain_and_bind "
-              "with null_terminated",
-              sync.access_path));
-        }
-        if (ir_sync.direction == PointerDir::kOut &&
-            !std::holds_alternative<ir::lifetime::Malloc>(ir_sync.lifetime)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "struct_sync access path $0: null_terminated output member "
-              "requires a lifetime annotation",
-              sync.access_path));
-        }
-      }
-      sync_param.members.push_back(std::move(ir_sync));
-    }
-
-    if (const clang::RecordDecl* top_def =
-            (top_record != nullptr) ? top_record->getDefinition() : nullptr;
-        top_def != nullptr) {
-      sync_param.has_sandbox_opaque_fields =
-          HasSandboxOpaqueField(*top_def, conv_ctx);
-      absl::flat_hash_set<std::string> covered_paths;
-      const std::string top_arrow = absl::StrCat(name, "->");
-      for (const ir::StructMemberSync& m : sync_param.members) {
-        absl::string_view nested = m.parent_prefix;
-        absl::ConsumePrefix(&nested, top_arrow);
-        std::string rel_path = absl::StrCat(nested, m.member_name);
-        // Only paths through the struct value itself (not through a member
-        // pointer) can be zeroed in the staging copy.
-        if (m.direction == PointerDir::kSandboxOpaque &&
-            !absl::StrContains(nested, "->")) {
-          sync_param.sandbox_opaque_paths.push_back(rel_path);
-        }
-        covered_paths.insert(std::move(rel_path));
-      }
-      for (const ir::StructCallbackField& cb : sync_param.callbacks) {
-        covered_paths.insert(cb.member_name);
-      }
-      // First `SANDBOX_OPAQUE_PTR` field that generated code cannot name.
-      std::string unnameable_opaque_field;
-
-      auto collect_unsynced_ptrs =
-          [&](auto& self, const clang::RecordDecl& cur_rec,
-              absl::string_view prefix, absl::string_view object_prefix,
-              absl::flat_hash_set<const clang::CXXRecordDecl*>& visited_bases,
-              bool in_array, bool in_union, bool enclosing_const,
-              bool enclosing_non_public, absl::string_view unnameable_base,
-              absl::string_view ambiguous_base) -> absl::Status {
-        const RecordAnnotations* rec_ann = conv_ctx.FindRecord(cur_rec);
-        std::string bad_union_field;
-        if (cur_rec.isUnion() &&
-            HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "pointer argument $0: union '$1' field $2 cannot carry "
-              "synchronized buffer, malloc, or callback annotations",
-              name, cur_rec.getNameAsString(), bad_union_field));
-        }
-        // Inherited fields are copied with the struct like its own fields, so
-        // they are scrubbed too. Their paths name the base class (for example
-        // `p->::ns::Base::field`), which also reaches a field that a field of
-        // the derived class hides. `object_prefix` tracks the enclosing `.`
-        // member subobject (empty at the top-level struct) so multi-level
-        // linear bases emit `::GrandBase::field` rather than nesting base
-        // qualifiers, while `visited_bases` detects repeated non-virtual
-        // diamond bases within the same class hierarchy.
-        if (const auto* cxx_rec =
-                llvm::dyn_cast<clang::CXXRecordDecl>(&cur_rec)) {
-          for (const clang::CXXBaseSpecifier& base : cxx_rec->bases()) {
-            const clang::CXXRecordDecl* base_def =
-                base.getType()->getAsCXXRecordDecl();
-            if (base_def != nullptr) {
-              base_def = base_def->getDefinition();
-            }
-            if (base_def == nullptr || base.isVirtual()) {
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: base '$1' of '$2' is $3", name,
-                  base.getType().getAsString(), cur_rec.getNameAsString(),
-                  base_def == nullptr ? "incomplete" : "virtual"));
-            }
-            const clang::ASTContext& ast_ctx = base_def->getASTContext();
-            const clang::QualType base_type =
-                base.getType().getCanonicalType().getUnqualifiedType();
-            clang::PrintingPolicy policy(ast_ctx.getLangOpts());
-            policy.SuppressTagKeyword = true;
-            // LLVM 21 renamed `PrintCanonicalTypes` to `PrintAsCanonical`. OSS
-            // builds support LLVM 18+ under C++20, so select the active field
-            // with a dependent `requires` check.
-            [](auto& printing_policy) {
-              if constexpr (requires {
-                              printing_policy.PrintAsCanonical = true;
-                            }) {
-                printing_policy.PrintAsCanonical = true;
-              } else {
-                printing_policy.PrintCanonicalTypes = true;
-              }
-            }(policy);
-            policy.FullyQualifiedName = true;
-            policy.UsePreferredNames = false;
-            const std::string base_name = base_type.getAsString(policy);
-            const std::string next_unnameable_base =
-                !unnameable_base.empty()
-                    ? std::string(unnameable_base)
-                    : (IsExternallyNameableType(ast_ctx, base_type)
-                           ? std::string()
-                           : base_name);
-            const bool is_repeated_base =
-                !visited_bases.insert(base_def->getCanonicalDecl()).second;
-            const std::string next_ambiguous_base =
-                !ambiguous_base.empty()
-                    ? std::string(ambiguous_base)
-                    : (is_repeated_base ? base_name : std::string());
-            ABSL_RETURN_IF_ERROR(
-                self(self, *base_def,
-                     absl::StrCat(object_prefix, "::", base_name, "::"),
-                     object_prefix, visited_bases, in_array, in_union,
-                     enclosing_const,
-                     enclosing_non_public ||
-                         base.getAccessSpecifier() != clang::AS_public,
-                     next_unnameable_base, next_ambiguous_base));
-          }
-        }
-        for (const clang::FieldDecl* field : cur_rec.fields()) {
-          const bool field_non_public =
-              enclosing_non_public || (field->getAccess() != clang::AS_public);
-          clang::QualType ftype = field->getType();
-          const bool field_in_array = in_array || ftype->isArrayType();
-          clang::QualType elem_type =
-              field->getASTContext().getBaseElementType(ftype);
-          const bool field_const = enclosing_const ||
-                                   ftype.isConstQualified() ||
-                                   elem_type.isConstQualified();
-
-          if (field->isAnonymousStructOrUnion() ||
-              (field->getName().empty() &&
-               elem_type->getAsRecordDecl() != nullptr)) {
-            const clang::RecordDecl* anon_rec = elem_type->getAsRecordDecl();
-            const clang::RecordDecl* anon_def =
-                anon_rec != nullptr ? anon_rec->getDefinition() : nullptr;
-            if (anon_def != nullptr) {
-              ABSL_RETURN_IF_ERROR(
-                  self(self, *anon_def, prefix, object_prefix, visited_bases,
-                       field_in_array,
-                       in_union || cur_rec.isUnion() || anon_def->isUnion(),
-                       field_const, field_non_public, unnameable_base,
-                       ambiguous_base));
-            }
-            continue;
-          }
-
-          std::string rel_path = absl::StrCat(prefix, field->getNameAsString());
-          // The generated code cannot set a reference to nullptr, so the struct
-          // copy would send the host address of a reference field to the
-          // sandboxee. Reject reference fields, also SANDBOX_OPAQUE_PTR ones.
-          if (ftype->isReferenceType()) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "pointer argument $0: field '$1' has reference type '$2', "
-                "which cannot be scrubbed; structs with reference fields "
-                "cannot be synchronized",
-                name, rel_path, ftype.getAsString()));
-          }
-          bool is_sandbox_opaque = false;
-          if (rec_ann != nullptr) {
-            for (const auto& member_ann : rec_ann->member_annotations) {
-              if (member_ann.name == field->getName()) {
-                is_sandbox_opaque =
-                    (member_ann.ptr_dir == PointerDir::kSandboxOpaque);
-                break;
-              }
-            }
-          }
-          if (is_sandbox_opaque) {
-            if (covered_paths.contains(rel_path)) {
-              continue;
-            }
-            if (!field_non_public && !field_const && !field_in_array &&
-                !in_union && !cur_rec.isUnion() && ambiguous_base.empty() &&
-                unnameable_base.empty()) {
-              sync_param.sandbox_opaque_paths.push_back(std::move(rel_path));
-            } else if (unnameable_opaque_field.empty()) {
-              unnameable_opaque_field = std::move(rel_path);
-            }
-            continue;
-          }
-          if (covered_paths.contains(rel_path)) {
-            if (in_union || cur_rec.isUnion()) {
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: union field '$1' cannot be "
-                  "synchronized or carry a callback typedef",
-                  name, rel_path));
-            }
-            continue;
-          }
-
-          if (elem_type->isPointerType() || elem_type->isMemberPointerType()) {
-            if (in_union || cur_rec.isUnion()) {
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: union field '$1' has non-opaque "
-                  "pointer or member-pointer type '$2'; annotate it with "
-                  "SANDBOX_OPAQUE_PTR if raw scalar/address copy is intended",
-                  name, rel_path, elem_type.getAsString()));
-            }
-            if (!ambiguous_base.empty()) {
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: unsynced pointer field '$1' in "
-                  "ambiguous repeated base '$2' of '$3' cannot be scrubbed; "
-                  "annotate the field with SANDBOX_OPAQUE_PTR",
-                  name, rel_path, ambiguous_base, top_def->getNameAsString()));
-            }
-            if (!unnameable_base.empty()) {
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: unsynced pointer field '$1' in base "
-                  "'$2' of '$3' without external linkage cannot be named in "
-                  "generated code to scrub it; move the base out of any "
-                  "anonymous namespace or local/private scope, or annotate the "
-                  "field with SANDBOX_OPAQUE_PTR",
-                  name, field->getNameAsString(), unnameable_base,
-                  top_def->getNameAsString()));
-            }
-            if ((elem_type->isFunctionPointerType() ||
-                 elem_type->isMemberPointerType()) &&
-                !ann.shallow_struct_sync) {
-              // Callback typedefs are only translated on the record's own
-              // fields, so they are no option for inherited fields.
-              const bool inherited = absl::StrContains(prefix, "::");
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: unsynced $1function or member pointer "
-                  "field '$2' in '$3'; use $4SANDBOX_OPAQUE_PTR, or "
-                  "SANDBOX_SHALLOW_SYNC",
-                  name, inherited ? "inherited " : "", rel_path,
-                  top_def->getNameAsString(),
-                  inherited ? "" : "a callback typedef, "));
-            }
-            if (field_non_public || field_const || field_in_array) {
-              const char* why = field_non_public ? "non-public"
-                                : field_const    ? "const-qualified"
-                                                 : "inside an array";
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: unsynced pointer field '$1' is $2 and "
-                  "cannot be scrubbed; annotate it with SANDBOX_OPAQUE_PTR or "
-                  "synchronize it",
-                  name, rel_path, why));
-            }
-            sync_param.unsynced_pointer_paths.push_back(std::move(rel_path));
-          } else if (const clang::RecordDecl* nested_rec =
-                         elem_type->getAsRecordDecl()) {
-            if (const clang::RecordDecl* nested_def =
-                    nested_rec->getDefinition()) {
-              const std::string nested_prefix = absl::StrCat(rel_path, ".");
-              absl::flat_hash_set<const clang::CXXRecordDecl*>
-                  nested_visited_bases;
-              ABSL_RETURN_IF_ERROR(
-                  self(self, *nested_def, nested_prefix, nested_prefix,
-                       nested_visited_bases, field_in_array,
-                       in_union || cur_rec.isUnion() || nested_def->isUnion(),
-                       field_const, field_non_public, unnameable_base,
-                       ambiguous_base));
-            }
-          }
-        }
-        return absl::OkStatus();
-      };
-      absl::flat_hash_set<const clang::CXXRecordDecl*> top_visited_bases;
-      ABSL_RETURN_IF_ERROR(collect_unsynced_ptrs(
-          collect_unsynced_ptrs, *top_def, /*prefix=*/"", /*object_prefix=*/"",
-          top_visited_bases, /*in_array=*/false,
-          /*in_union=*/top_def->isUnion(), /*enclosing_const=*/false,
-          /*enclosing_non_public=*/false, /*unnameable_base=*/"",
-          /*ambiguous_base=*/""));
-      // An `out_ptr` struct with caller-allocated member buffers starts as a
-      // copy of the caller's struct, and generated code zeroes its
-      // `SANDBOX_OPAQUE_PTR` fields by name (see `sandbox_opaque_paths`).
-      const bool has_caller_buffers = std::any_of(
-          sync_param.members.begin(), sync_param.members.end(),
-          [](const ir::StructMemberSync& m) {
-            return m.direction != PointerDir::kSandboxOpaque &&
-                   !std::holds_alternative<ir::lifetime::Malloc>(m.lifetime);
-          });
-      if (sync_param.direction == PointerDir::kOut && has_caller_buffers &&
-          !unnameable_opaque_field.empty()) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "pointer argument $0: SANDBOX_OPAQUE_PTR field '$1' of an out_ptr "
-            "struct with caller-allocated member buffers cannot be zeroed "
-            "before the call, because generated code cannot name it (it is "
-            "non-public, const, in an array or a union, or in an unnameable or "
-            "repeated base); use inout_ptr or make the field nameable",
-            name, unnameable_opaque_field));
-      }
-    }
-
-    ir_param.payload = std::move(sync_param);
+    ABSL_ASSIGN_OR_RETURN(
+        ir_param.payload,
+        BuildStructSyncParam(name, type, ann, std::move(struct_callbacks),
+                             conv_ctx));
     return ir_param;
   }
 
@@ -2829,8 +2832,8 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
       // `CheckCallbackTypedefReturnAnnotations`).
       ir_param.payload = ir::BufferParam{
           .direction = PointerDir::kOut,
-          .bounds = AnnotationsToBufferBounds(cr->callback_annotations),
-          .lifetime = AnnotationsToLifetimePolicy(cr->callback_annotations),
+          .bounds = ToBufferBounds(cr->callback_annotations.size_type),
+          .lifetime = ToLifetimePolicy(cr->callback_annotations.lifetime),
       };
     } else if (!is_return_value && !is_pointee_contract &&
                !ann.pointee_contract.has_value() &&
@@ -2840,12 +2843,11 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
       auto inner_param = std::make_shared<ir::Parameter>(ir::Parameter{
           .name = std::string(name),
           .type = std::move(inner_type_info),
-          .payload =
-              ir::BufferParam{
-                  .direction = PointerDir::kOut,
-                  .bounds = AnnotationsToBufferBounds(ann),
-                  .lifetime = ir::lifetime::Malloc{},
-              },
+          .payload = ir::BufferParam{
+              .direction = PointerDir::kOut,
+              .bounds = ToBufferBounds(ann.size_type),
+              .lifetime = ir::lifetime::Malloc{},
+          },
       });
       ir_param.payload = ir::BufferParam{
           .direction = PointerDir::kOut,
@@ -2997,8 +2999,8 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
       ir_param.payload = ir::BufferParam{
           .direction = ann.ptr_dir.value_or(is_return_value ? PointerDir::kOut
                                                             : PointerDir::kIn),
-          .bounds = AnnotationsToBufferBounds(ann),
-          .lifetime = AnnotationsToLifetimePolicy(ann),
+          .bounds = ToBufferBounds(ann.size_type),
+          .lifetime = ToLifetimePolicy(ann.lifetime),
           .context_bound = std::move(ann.context_bound),
           .uninitialized = ann.uninitialized,
           .has_sandbox_opaque_fields =
