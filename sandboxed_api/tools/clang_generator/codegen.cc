@@ -823,6 +823,21 @@ std::string CompileSizedByBindingExpr(absl::string_view context_var,
   return CompileCheckedSizeExpr(CompileBindingExpr(context_var, expr));
 }
 
+// Returns the `sapi::v::Var` pointer-synchronization method name for `dir`.
+// When `force_both_on_out` is true, an output-only struct/array contains
+// host-initialized pointer or callback fields that must be transferred into
+// the sandbox before the call as well as copied back afterward.
+absl::string_view SyncPtrMethod(PointerDir dir,
+                                bool force_both_on_out = false) {
+  if (dir == PointerDir::kIn) {
+    return "PtrBefore()";
+  }
+  if (dir == PointerDir::kOut && !force_both_on_out) {
+    return "PtrAfter()";
+  }
+  return "PtrBoth()";
+}
+
 // Returns true if `type` is a pointer to `const char` (or a pointer to
 // `const char*` for global string output parameters).
 bool IsConstCharPointee(const ir::TypeInfo& type) {
@@ -967,31 +982,12 @@ std::string GetParamCapacityAsBytesExpr(const ir::Parameter& param,
       buf.bounds);
 }
 
-// Computes the active data size in bytes for a buffer parameter.
+// Computes the active data size in bytes for a buffer parameter. Only
+// outparam-sized buffers distinguish active data size from allocation capacity.
 std::string GetParamSizeAsBytesExpr(const ir::Parameter& param,
                                     const ir::BufferParam& buf) {
   return std::visit(
       absl::Overload{
-          [&](const ir::bounds::Singleton&) {
-            DCHECK(!param.type.is_pointee_void())
-                << "void* buffer parameter must have byte-based bounds";
-            return absl::Substitute("sizeof(*$0)", param.name);
-          },
-          [&](const ir::bounds::ElemCount& elem) {
-            DCHECK(!param.type.is_pointee_void())
-                << "void* buffer parameter cannot use element-count bounds";
-            if (std::optional<absl::string_view> ident =
-                    DereferencedIdent(elem.size_expr)) {
-              return absl::Substitute(
-                  "($1 == nullptr ? 0 : "
-                  "sandbox->CheckedMultiply(sizeof(*$0), "
-                  "sapi::lwbox::CheckedToSizeT(*$1)))",
-                  param.name, *ident);
-            }
-            return absl::Substitute(
-                "sandbox->CheckedMultiply(sizeof(*$0), ($1))", param.name,
-                CompileCheckedSizeExpr(elem.size_expr));
-          },
           [&](const ir::bounds::ElemSizedByOutparam& elem) {
             DCHECK(!param.type.is_pointee_void())
                 << "void* buffer parameter cannot use element-count bounds";
@@ -1001,32 +997,19 @@ std::string GetParamSizeAsBytesExpr(const ir::Parameter& param,
                 "sapi::lwbox::CheckedToSizeT(*$1)))",
                 param.name, elem.outparam_name);
           },
-          [](const ir::bounds::ByteCount& byte) {
-            return CompileDerefOrRawSizeExpr(byte.size_expr);
-          },
           [](const ir::bounds::ByteSizedByOutparam& byte) {
             return absl::Substitute(
                 "($0 == nullptr ? 0 : sapi::lwbox::CheckedToSizeT(*$0))",
                 byte.outparam_name);
           },
-          [&](const ir::bounds::SizedByBinding& binding) {
-            std::string context_var = ResolveContextName(binding.context_expr);
-            std::string expr =
-                CompileSizedByBindingExpr(context_var, binding.binding_name);
-            if (binding.is_elem_sized) {
-              return absl::Substitute(
-                  "sandbox->CheckedMultiply(sizeof(*$0), ($1))", param.name,
-                  expr);
-            }
-            return expr;
-          },
-          [&](const ir::bounds::NullTerminated&) {
-            if (IsConstCharPointee(param.type)) {
-              return absl::Substitute(
-                  "strlen(reinterpret_cast<const char*>($0)) + 1", param.name);
-            }
-            return absl::Substitute("sapi::lwbox::NullTerminatedByteSize($0)",
-                                    param.name);
+          [&](const auto& b) {
+            using T = std::decay_t<decltype(b)>;
+            static_assert(
+                IsOneOf<T, ir::bounds::Singleton, ir::bounds::ElemCount,
+                        ir::bounds::ByteCount, ir::bounds::SizedByBinding,
+                        ir::bounds::NullTerminated>,
+                "Unhandled buffer bounds in GetParamSizeAsBytesExpr!");
+            return GetParamCapacityAsBytesExpr(param, buf);
           },
       },
       buf.bounds);
@@ -1936,7 +1919,7 @@ void EmitMultiLevelCallbackParamMarshaling(
                                     ir::bounds::ElemSizedByOutparam,
                                     ir::bounds::ByteSizedByOutparam>,
                             "Unhandled outer bounds in "
-                            "EmitCallbackMultiLevelPointerParam!");
+                            "EmitMultiLevelCallbackParamMarshaling!");
               return "1";
             },
         },
@@ -1956,20 +1939,25 @@ void EmitMultiLevelCallbackParamMarshaling(
 
   std::string elem_bufs_decl;
   std::string elem_marshal;
-  if (inner_param.Is<ir::OpaquePointerParam>()) {
-    elem_marshal = absl::Substitute(
-        R"(          sapi_host_ptrs_$0[sapi_i] = sapi_remote_ptrs_$0[sapi_i];)",
-        p_name);
-  } else if (const auto* inner_buf = inner_param.As<ir::BufferParam>()) {
-    CHECK(inner_buf->pointee == nullptr)
-        << "Multi-level callback parameters deeper than 2 levels are not "
-           "supported";
-    elem_bufs_decl = absl::Substitute(
-        "      std::vector<std::vector<char>> sapi_elem_bufs_$0;\n", p_name);
-    if (std::holds_alternative<ir::bounds::NullTerminated>(inner_buf->bounds)) {
-      if (inner_param.type.is_pointee_record()) {
-        elem_marshal = absl::Substitute(
-            R"(          if (sapi_remote_ptrs_$0[sapi_i] != nullptr) {
+  std::visit(
+      absl::Overload{
+          [&](const ir::OpaquePointerParam&) {
+            elem_marshal = absl::Substitute(
+                R"(          sapi_host_ptrs_$0[sapi_i] = sapi_remote_ptrs_$0[sapi_i];)",
+                p_name);
+          },
+          [&](const ir::BufferParam& inner_buf) {
+            CHECK(inner_buf.pointee == nullptr)
+                << "Multi-level callback parameters deeper than 2 levels are "
+                   "not supported";
+            elem_bufs_decl = absl::Substitute(
+                "      std::vector<std::vector<char>> sapi_elem_bufs_$0;\n",
+                p_name);
+            if (std::holds_alternative<ir::bounds::NullTerminated>(
+                    inner_buf.bounds)) {
+              if (inner_param.type.is_pointee_record()) {
+                elem_marshal = absl::Substitute(
+                    R"(          if (sapi_remote_ptrs_$0[sapi_i] != nullptr) {
             sapi_elem_bufs_$0.push_back(
                 sapi::lwbox::ReadNullTerminatedArray<$2>(
                     *sandbox,
@@ -1977,11 +1965,11 @@ void EmitMultiLevelCallbackParamMarshaling(
             sapi_host_ptrs_$0[sapi_i] =
                 reinterpret_cast<$1>(sapi_elem_bufs_$0.back().data());
           })",
-            p_name, inner_ptr_type,
-            inner_param.type.unqualified_pointee_type_name());
-      } else {
-        elem_marshal = absl::Substitute(
-            R"(          if (sapi_remote_ptrs_$0[sapi_i] != nullptr) {
+                    p_name, inner_ptr_type,
+                    inner_param.type.unqualified_pointee_type_name());
+              } else {
+                elem_marshal = absl::Substitute(
+                    R"(          if (sapi_remote_ptrs_$0[sapi_i] != nullptr) {
             sapi_elem_bufs_$0.push_back(
                 sapi::lwbox::ReadNullTerminatedArray(
                     *sandbox,
@@ -1990,29 +1978,37 @@ void EmitMultiLevelCallbackParamMarshaling(
             sapi_host_ptrs_$0[sapi_i] =
                 reinterpret_cast<$1>(sapi_elem_bufs_$0.back().data());
           })",
-            p_name, inner_ptr_type);
-      }
-    } else {
-      std::string elem_bytes_expr =
-          std::visit(absl::Overload{
-                         [&](const ir::bounds::Singleton&) -> std::string {
-                           return absl::Substitute("sizeof(**$0)", p_name);
-                         },
-                         [&](const ir::bounds::ElemCount& e) -> std::string {
-                           return absl::Substitute(
-                               "sandbox->CheckedMultiply(sizeof(**$0), ($1))",
-                               p_name, CompileCheckedSizeExpr(e.size_expr));
-                         },
-                         [](const ir::bounds::ByteCount& b) -> std::string {
-                           return CompileCheckedSizeExpr(b.size_expr);
-                         },
-                         [&](const auto&) -> std::string {
-                           return absl::Substitute("sizeof(**$0)", p_name);
-                         },
-                     },
-                     inner_buf->bounds);
-      elem_marshal = absl::Substitute(
-          R"(          if (sapi_remote_ptrs_$0[sapi_i] != nullptr) {
+                    p_name, inner_ptr_type);
+              }
+              return;
+            }
+            std::string elem_bytes_expr = std::visit(
+                absl::Overload{
+                    [&](const ir::bounds::Singleton&) -> std::string {
+                      return absl::Substitute("sizeof(**$0)", p_name);
+                    },
+                    [&](const ir::bounds::ElemCount& e) -> std::string {
+                      return absl::Substitute(
+                          "sandbox->CheckedMultiply(sizeof(**$0), ($1))",
+                          p_name, CompileCheckedSizeExpr(e.size_expr));
+                    },
+                    [](const ir::bounds::ByteCount& b) -> std::string {
+                      return CompileCheckedSizeExpr(b.size_expr);
+                    },
+                    [&](const auto& b) -> std::string {
+                      using T = std::decay_t<decltype(b)>;
+                      static_assert(IsOneOf<T, ir::bounds::NullTerminated,
+                                            ir::bounds::SizedByBinding,
+                                            ir::bounds::ElemSizedByOutparam,
+                                            ir::bounds::ByteSizedByOutparam>,
+                                    "Unhandled inner bounds in "
+                                    "EmitMultiLevelCallbackParamMarshaling!");
+                      return absl::Substitute("sizeof(**$0)", p_name);
+                    },
+                },
+                inner_buf.bounds);
+            elem_marshal = absl::Substitute(
+                R"(          if (sapi_remote_ptrs_$0[sapi_i] != nullptr) {
             size_t sapi_elem_bytes = $2;
             sapi_elem_bufs_$0.emplace_back(
                 std::max<size_t>(sapi_elem_bytes, 1));
@@ -2023,9 +2019,19 @@ void EmitMultiLevelCallbackParamMarshaling(
             sapi_host_ptrs_$0[sapi_i] =
                 reinterpret_cast<$1>(sapi_elem_bufs_$0.back().data());
           })",
-          p_name, inner_ptr_type, elem_bytes_expr);
-    }
-  }
+                p_name, inner_ptr_type, elem_bytes_expr);
+          },
+          [](const auto& other) {
+            using T = std::decay_t<decltype(other)>;
+            static_assert(
+                IsOneOf<T, ir::VoidParam, ir::ScalarParam, ir::CppStringParam,
+                        ir::StructSyncParam, ir::CallbackParam,
+                        ir::SandboxeeCallbackParam>,
+                "Unhandled pointee payload in "
+                "EmitMultiLevelCallbackParamMarshaling!");
+          },
+      },
+      inner_param.payload);
 
   pre_call_blocks.push_back(absl::Substitute(
       R"($2      std::vector<$1> sapi_host_ptrs_$0;
@@ -2039,6 +2045,37 @@ $5
       })",
       p_name, inner_ptr_type, elem_bufs_decl, p_type, read_outer,
       elem_marshal));
+}
+
+// Emits a host-private `sapi::v::Array<char>` staging buffer for a fixed-size
+// callback buffer or shallow struct pointer parameter.
+std::string EmitCallbackStagingBufferPreCall(
+    const ir::Parameter& p, PointerDir dir, absl::string_view size_expr,
+    absl::string_view post_setup = "") {
+  std::string maybe_transfer_from =
+      dir == PointerDir::kOut
+          ? absl::Substitute(
+                "        if (sapi_arr_$0->GetSize() > 0) {\n"
+                "          memset(sapi_arr_$0->GetData(), 0, "
+                "sapi_arr_$0->GetSize());\n"
+                "        }\n",
+                p.name)
+          : absl::Substitute(
+                "        "
+                "sandbox->Check(sandbox->TransferFromSandboxee(&sapi_arr_$0."
+                "value()));\n",
+                p.name);
+  return absl::Substitute(
+      R"(      $1 sapi_host_$0 = nullptr;
+      std::optional<sapi::v::Array<char>> sapi_arr_$0;
+      if ($0 != nullptr) {
+        sapi_arr_$0.emplace($2);
+        sapi_arr_$0->SetRemote(
+            const_cast<void*>(reinterpret_cast<const void*>($0)));
+$3        sapi_host_$0 = reinterpret_cast<$1>(sapi_arr_$0->GetData());
+$4      })",
+      p.name, p.type.canonical_name, size_expr, maybe_transfer_from,
+      post_setup);
 }
 
 // Emits parameter marshaling blocks (pre-call and post-call) for a host-side
@@ -2120,87 +2157,50 @@ void EmitCallbackParamMarshaling(absl::Span<const ir::Parameter> parameters,
                 }
                 return;
               }
-              std::string size_expr = GetParamCapacityAsBytesExpr(p, p_buf);
               // Output-only callback buffers (including `SANDBOX_OUT_PTR` count
               // siblings) must never be transferred from the untrusted
               // sandboxee before invoking the host callback: an uninitialized
               // or sandboxee-crafted count would otherwise trigger `CHECK_LE`
               // or overwrite the output buffer on early callback return. Zero
               // the host buffer instead so unwritten output slots stay 0.
-              std::string maybe_transfer_from =
-                  p_buf.direction == PointerDir::kOut
-                      ? absl::Substitute(
-                            "        if (sapi_arr_$0->GetSize() > 0) {\n"
-                            "          memset(sapi_arr_$0->GetData(), 0, "
-                            "sapi_arr_$0->GetSize());\n"
-                            "        }\n",
-                            p_name)
-                      : absl::Substitute(
-                            "        "
-                            "sandbox->Check(sandbox->"
-                            "TransferFromSandboxee(&sapi_arr_$0."
-                            "value()));\n",
-                            p_name);
-              pre_call_blocks.push_back(absl::Substitute(
-                  R"(      $1 sapi_host_$0 = nullptr;
-      std::optional<sapi::v::Array<char>> sapi_arr_$0;
-      if ($0 != nullptr) {
-        sapi_arr_$0.emplace($2);
-        sapi_arr_$0->SetRemote(
-            const_cast<void*>(reinterpret_cast<const void*>($0)));
-$3        sapi_host_$0 = reinterpret_cast<$1>(sapi_arr_$0->GetData());
-      })",
-                  p_name, p_type, size_expr, maybe_transfer_from));
+              pre_call_blocks.push_back(EmitCallbackStagingBufferPreCall(
+                  p, p_buf.direction, GetParamCapacityAsBytesExpr(p, p_buf)));
               if (p_buf.direction == PointerDir::kOut ||
                   p_buf.direction == PointerDir::kInOut) {
+                auto append_outparam_sync =
+                    [&](absl::string_view active_bytes_expr) {
+                      absl::SubstituteAndAppend(
+                          &param_sync_post_call,
+                          R"(      if (sapi_arr_$0.has_value()) {
+        size_t sapi_out_bytes_$0 = $1;
+        CHECK_LE(sapi_out_bytes_$0, sapi_arr_$0->GetSize());
+        if (sapi_out_bytes_$0 > 0) {
+          sandbox->Check(
+              sandbox->rpc_channel()
+                  ->CopyToSandbox(
+                      reinterpret_cast<uintptr_t>($0),
+                      absl::MakeSpan(sapi_arr_$0->GetData(),
+                                     sapi_out_bytes_$0))
+                  .status());
+        }
+      }
+)",
+                          p_name, active_bytes_expr);
+                    };
                 std::visit(
                     absl::Overload{
                         [&](const ir::bounds::ElemSizedByOutparam& elem_out) {
-                          std::string active_bytes_expr = absl::Substitute(
+                          append_outparam_sync(absl::Substitute(
                               "(sapi_host_$1 == nullptr ? 0 : "
                               "sandbox->CheckedMultiply(sizeof(*$0), "
                               "sapi::lwbox::CheckedToSizeT(*sapi_host_$1)))",
-                              p_name, elem_out.outparam_name);
-                          absl::SubstituteAndAppend(
-                              &param_sync_post_call,
-                              R"(      if (sapi_arr_$0.has_value()) {
-        size_t sapi_out_bytes_$0 = $1;
-        CHECK_LE(sapi_out_bytes_$0, sapi_arr_$0->GetSize());
-        if (sapi_out_bytes_$0 > 0) {
-          sandbox->Check(
-              sandbox->rpc_channel()
-                  ->CopyToSandbox(
-                      reinterpret_cast<uintptr_t>($0),
-                      absl::MakeSpan(sapi_arr_$0->GetData(),
-                                     sapi_out_bytes_$0))
-                  .status());
-        }
-      }
-)",
-                              p_name, active_bytes_expr);
+                              p_name, elem_out.outparam_name));
                         },
                         [&](const ir::bounds::ByteSizedByOutparam& byte_out) {
-                          std::string active_bytes_expr = absl::Substitute(
+                          append_outparam_sync(absl::Substitute(
                               "(sapi_host_$0 == nullptr ? 0 : "
                               "sapi::lwbox::CheckedToSizeT(*sapi_host_$0))",
-                              byte_out.outparam_name);
-                          absl::SubstituteAndAppend(
-                              &param_sync_post_call,
-                              R"(      if (sapi_arr_$0.has_value()) {
-        size_t sapi_out_bytes_$0 = $1;
-        CHECK_LE(sapi_out_bytes_$0, sapi_arr_$0->GetSize());
-        if (sapi_out_bytes_$0 > 0) {
-          sandbox->Check(
-              sandbox->rpc_channel()
-                  ->CopyToSandbox(
-                      reinterpret_cast<uintptr_t>($0),
-                      absl::MakeSpan(sapi_arr_$0->GetData(),
-                                     sapi_out_bytes_$0))
-                  .status());
-        }
-      }
-)",
-                              p_name, active_bytes_expr);
+                              byte_out.outparam_name));
                         },
                         [&](const auto& b) {
                           using B = std::decay_t<decltype(b)>;
@@ -2247,21 +2247,6 @@ $3        sapi_host_$0 = reinterpret_cast<$1>(sapi_arr_$0->GetData());
                      "supported in callbacks: "
                   << p_name;
               lambda_call_args.push_back(absl::StrCat("sapi_host_", p_name));
-              std::string size_expr = absl::Substitute("sizeof(*$0)", p_name);
-              std::string maybe_transfer_from =
-                  sync.direction == PointerDir::kOut
-                      ? absl::Substitute(
-                            "        if (sapi_arr_$0->GetSize() > 0) {\n"
-                            "          memset(sapi_arr_$0->GetData(), 0, "
-                            "sapi_arr_$0->GetSize());\n"
-                            "        }\n",
-                            p_name)
-                      : absl::Substitute(
-                            "        "
-                            "sandbox->Check(sandbox->"
-                            "TransferFromSandboxee(&sapi_arr_$0."
-                            "value()));\n",
-                            p_name);
               std::string pre_scrub;
               if (sync.direction != PointerDir::kOut) {
                 const bool pointee_is_const =
@@ -2278,16 +2263,9 @@ $3        sapi_host_$0 = reinterpret_cast<$1>(sapi_arr_$0->GetData());
                                             host_struct_ptr, path);
                 }
               }
-              pre_call_blocks.push_back(absl::Substitute(
-                  R"(      $1 sapi_host_$0 = nullptr;
-      std::optional<sapi::v::Array<char>> sapi_arr_$0;
-      if ($0 != nullptr) {
-        sapi_arr_$0.emplace($2);
-        sapi_arr_$0->SetRemote(
-            const_cast<void*>(reinterpret_cast<const void*>($0)));
-$3        sapi_host_$0 = reinterpret_cast<$1>(sapi_arr_$0->GetData());
-$4      })",
-                  p_name, p_type, size_expr, maybe_transfer_from, pre_scrub));
+              pre_call_blocks.push_back(EmitCallbackStagingBufferPreCall(
+                  p, sync.direction, absl::Substitute("sizeof(*$0)", p_name),
+                  pre_scrub));
               if (sync.direction == PointerDir::kOut ||
                   sync.direction == PointerDir::kInOut) {
                 std::string post_scrub;
@@ -3005,6 +2983,50 @@ bool HasShadowLeafOutputBuffer(const ir::Parameter& pointee_param) {
   return false;
 }
 
+// Emits host pre-call allocation and transfer of a shadow `sapi::v::ConstCStr`
+// owned by `sapi_owned_<top_param_name>`.
+void EmitOwnedConstCStrPreCall(absl::string_view host_expr,
+                               absl::string_view remote_lhs,
+                               absl::string_view top_param_name,
+                               absl::string_view indent,
+                               std::string& pre_call) {
+  absl::SubstituteAndAppend(
+      &pre_call,
+      "$0if (($1) != nullptr) {\n"
+      "$0  auto sapi_cstr = std::make_unique<sapi::v::ConstCStr>($1);\n"
+      "$0  sandbox->Check(sandbox->Allocate(sapi_cstr.get(), "
+      "/*automatic_free=*/true));\n"
+      "$0  sandbox->Check(sandbox->TransferToSandboxee(sapi_cstr.get()));\n"
+      "$0  $2 = reinterpret_cast<const char*>(sapi_cstr->GetRemote());\n"
+      "$0  sapi_owned_$3.push_back(std::move(sapi_cstr));\n"
+      "$0}\n",
+      indent, host_expr, remote_lhs, top_param_name);
+}
+
+// Emits host marshaling for an out-parameter pointer whose pointee is copied
+// from the sandboxee and cached in `ContextBindingRegistry`.
+void EmitCopyFromAndBindOutParam(const ir::Parameter& param,
+                                 absl::string_view pointee_type, PointerDir dir,
+                                 const CopyFromAndBindOutPtr& cb,
+                                 const ir::BufferBounds& bounds,
+                                 std::string& pre_call, std::string& call_args,
+                                 std::string& post_call) {
+  absl::SubstituteAndAppend(&pre_call,
+                            "  sapi::v::Reg<$0> sapi_tmp_$1(nullptr);\n",
+                            pointee_type, param.name);
+  absl::SubstituteAndAppend(
+      &call_args, "$0 == nullptr ? nullptr : sapi_tmp_$0.$1", param.name,
+      SyncPtrMethod(dir, /*force_both_on_out=*/true));
+  absl::StrAppend(&post_call, EmitCopyFromAndBindOutPtrCode(
+                                  cb, absl::StrCat("sapi_tmp_", param.name),
+                                  pointee_type, bounds));
+  absl::SubstituteAndAppend(&post_call,
+                            "  if ($0 != nullptr) {\n"
+                            "    *$0 = sapi_tmp_$0.GetValue();\n"
+                            "  }\n",
+                            param.name);
+}
+
 // Emits pre-call conversion of a single host pointer expression `host_expr`
 // (described by `inner_param` when `IsCalleeWrittenPointerValue(inner_param)`
 // is true) into a remote pointer value stored in `remote_lhs`.
@@ -3012,29 +3034,30 @@ void EmitCalleeWrittenPointerPreCall(
     const ir::Parameter& inner_param, absl::string_view top_param_name,
     absl::string_view host_expr, absl::string_view remote_lhs,
     absl::string_view indent, bool uses_owned_vars, std::string& pre_call) {
-  if (inner_param.Is<ir::OpaquePointerParam>()) {
-    absl::SubstituteAndAppend(&pre_call, "$0$1 = $2;\n", indent, remote_lhs,
-                              host_expr);
-    return;
-  }
-  if (const auto* buf = inner_param.As<ir::BufferParam>()) {
-    if (UsesCStringEmission(inner_param, *buf)) {
-      if (uses_owned_vars && inner_param.IsInput()) {
-        absl::SubstituteAndAppend(
-            &pre_call,
-            "$0if (($1) != nullptr) {\n"
-            "$0  auto sapi_cstr = std::make_unique<sapi::v::ConstCStr>($1);\n"
-            "$0  sandbox->Check(sandbox->Allocate(sapi_cstr.get(), "
-            "/*automatic_free=*/true));\n"
-            "$0  "
-            "sandbox->Check(sandbox->TransferToSandboxee(sapi_cstr.get()));\n"
-            "$0  $2 = reinterpret_cast<const char*>(sapi_cstr->GetRemote());\n"
-            "$0  sapi_owned_$3.push_back(std::move(sapi_cstr));\n"
-            "$0}\n",
-            indent, host_expr, remote_lhs, top_param_name);
-      }
-    }
-  }
+  std::visit(absl::Overload{
+                 [&](const ir::OpaquePointerParam&) {
+                   absl::SubstituteAndAppend(&pre_call, "$0$1 = $2;\n", indent,
+                                             remote_lhs, host_expr);
+                 },
+                 [&](const ir::BufferParam& buf) {
+                   if (UsesCStringEmission(inner_param, buf) &&
+                       uses_owned_vars && inner_param.IsInput()) {
+                     EmitOwnedConstCStrPreCall(host_expr, remote_lhs,
+                                               top_param_name, indent,
+                                               pre_call);
+                   }
+                 },
+                 [](const auto& other) {
+                   using T = std::decay_t<decltype(other)>;
+                   static_assert(
+                       IsOneOf<T, ir::VoidParam, ir::ScalarParam,
+                               ir::CppStringParam, ir::StructSyncParam,
+                               ir::CallbackParam, ir::SandboxeeCallbackParam>,
+                       "Unhandled pointee payload in "
+                       "EmitCalleeWrittenPointerPreCall!");
+                 },
+             },
+             inner_param.payload);
 }
 
 // Emits post-call translation of a remote pointer expression `remote_expr`
@@ -3094,24 +3117,11 @@ void EmitShadowPointerElement(const ir::Parameter& inner_param,
     return;
   }
 
-  std::string inner_type = inner_param.type.canonical_name;
-  if (inner_param.type.is_const && absl::EndsWith(inner_type, "const")) {
-    inner_type = std::string(absl::StripAsciiWhitespace(
-        absl::string_view(inner_type).substr(0, inner_type.size() - 5)));
-  }
+  std::string inner_type = inner_param.type.value_type_name();
 
   if (UsesCStringEmission(inner_param, *inner_buf)) {
-    absl::SubstituteAndAppend(
-        &pre_call,
-        "$0if (($1) != nullptr) {\n"
-        "$0  auto sapi_cstr = std::make_unique<sapi::v::ConstCStr>($1);\n"
-        "$0  sandbox->Check(sandbox->Allocate(sapi_cstr.get(), "
-        "/*automatic_free=*/true));\n"
-        "$0  sandbox->Check(sandbox->TransferToSandboxee(sapi_cstr.get()));\n"
-        "$0  $2 = reinterpret_cast<const char*>(sapi_cstr->GetRemote());\n"
-        "$0  sapi_owned_$3.push_back(std::move(sapi_cstr));\n"
-        "$0}\n",
-        indent, host_expr, remote_lhs, top_param_name);
+    EmitOwnedConstCStrPreCall(host_expr, remote_lhs, top_param_name, indent,
+                              pre_call);
     return;
   }
 
@@ -3369,22 +3379,10 @@ void EmitMultiLevelPointerParam(const ir::Parameter& param,
       if (inner_buf != nullptr &&
           inner_buf->context_bound.copy_from_and_bind.has_value()) {
         DCHECK_EQ(buf.direction, PointerDir::kOut);
-        absl::SubstituteAndAppend(&pre_call,
-                                  "  sapi::v::Reg<$0> sapi_tmp_$1(nullptr);\n",
-                                  inner_ptr_type, param.name);
-        absl::SubstituteAndAppend(
-            &call_args, "$0 == nullptr ? nullptr : sapi_tmp_$0.PtrBoth()",
-            param.name);
-        absl::StrAppend(&post_call,
-                        EmitCopyFromAndBindOutPtrCode(
-                            *inner_buf->context_bound.copy_from_and_bind,
-                            absl::StrCat("sapi_tmp_", param.name),
-                            inner_ptr_type, inner_buf->bounds));
-        absl::SubstituteAndAppend(&post_call,
-                                  "  if ($0 != nullptr) {\n"
-                                  "    *$0 = sapi_tmp_$0.GetValue();\n"
-                                  "  }\n",
-                                  param.name);
+        EmitCopyFromAndBindOutParam(
+            param, inner_ptr_type, buf.direction,
+            *inner_buf->context_bound.copy_from_and_bind, inner_buf->bounds,
+            pre_call, call_args, post_call);
         return;
       }
 
@@ -3406,11 +3404,9 @@ void EmitMultiLevelPointerParam(const ir::Parameter& param,
       // Zero-initialize the sandbox slot before the RPC (`PtrBoth()`) on
       // `out_ptr` and `inout_ptr` so an early-error return in the callee reads
       // back `nullptr` instead of uninitialized remote memory.
-      std::string ptr_access =
-          (buf.direction == PointerDir::kIn) ? "PtrBefore()" : "PtrBoth()";
-      absl::SubstituteAndAppend(&call_args,
-                                "$0 == nullptr ? nullptr : sapi_tmp_$0.$1",
-                                param.name, ptr_access);
+      absl::SubstituteAndAppend(
+          &call_args, "$0 == nullptr ? nullptr : sapi_tmp_$0.$1", param.name,
+          SyncPtrMethod(buf.direction, /*force_both_on_out=*/true));
       if (buf.direction == PointerDir::kOut ||
           buf.direction == PointerDir::kInOut) {
         absl::SubstituteAndAppend(&post_call, "  if ($0 != nullptr) {\n",
@@ -3515,11 +3511,10 @@ void EmitMultiLevelPointerParam(const ir::Parameter& param,
         "      sandbox->CheckedMultiply(sizeof($1), sapi_count_$0));\n",
         param.name, inner_ptr_type);
 
-    std::string ptr_access = "PtrBefore()";
-    if (child_is_callee_written) {
-      ptr_access =
-          (buf.direction == PointerDir::kIn) ? "PtrBefore()" : "PtrBoth()";
-    }
+    absl::string_view ptr_access =
+        child_is_callee_written
+            ? SyncPtrMethod(buf.direction, /*force_both_on_out=*/true)
+            : "PtrBefore()";
     absl::SubstituteAndAppend(&call_args,
                               "$0 == nullptr ? nullptr : sapi_tmp_$0.$1",
                               param.name, ptr_access);
@@ -4465,6 +4460,408 @@ void EmitStructSyncParam(const ir::Parameter& param,
                                      param.name));
   }
 }
+// Emits a null-terminated `const char*` buffer that `UsesCStringEmission`
+// selects. An input string is copied into the sandbox as a
+// `sapi::v::ConstCStr`. An output or in/out string with
+// `lifetime_sandbox_global` is passed as a pointer register, and the host
+// reads the returned string through `GlobalStringRegistry`.
+void EmitCStringBufferParam(const ir::Parameter& param,
+                            const ir::BufferParam& buf, std::string& pre_call,
+                            std::string& call_args, std::string& post_call) {
+  if (buf.direction == PointerDir::kIn) {
+    // Guard `ConstCStr` construction against null pointers because
+    // its constructor calls `strlen()` unconditionally.
+    absl::SubstituteAndAppend(&pre_call,
+                              "  std::optional<sapi::v::ConstCStr> "
+                              "sapi_tmp_$0;\n"
+                              "  if ($0 != nullptr) {\n"
+                              "    sapi_tmp_$0.emplace($0);\n"
+                              "  }\n",
+                              param.name);
+    absl::SubstituteAndAppend(
+        &call_args, "sapi_tmp_$0 ? sapi_tmp_$0->PtrBefore() : nullptr",
+        param.name);
+    return;
+  }
+  if (!std::holds_alternative<ir::lifetime::SandboxGlobal>(buf.lifetime)) {
+    return;
+  }
+  if (buf.direction == PointerDir::kOut) {
+    absl::SubstituteAndAppend(
+        &pre_call, "  sapi::v::Reg<const char*> sapi_tmp_$0(nullptr);\n",
+        param.name);
+    absl::SubstituteAndAppend(&call_args, "sapi_tmp_$0.PtrBoth()", param.name);
+  } else if (buf.direction == PointerDir::kInOut) {
+    absl::SubstituteAndAppend(
+        &pre_call,
+        R"(  std::unique_ptr<sapi::v::ConstCStr> sapi_cstr_$0;
+  const char* remote_$0 = nullptr;
+  if ($0 != nullptr && *$0 != nullptr) {
+    sapi_cstr_$0 = std::make_unique<sapi::v::ConstCStr>(*$0);
+    sandbox->Check(sandbox->Allocate(sapi_cstr_$0.get(),
+                   /*automatic_free=*/true));
+    sandbox->Check(sandbox->TransferToSandboxee(sapi_cstr_$0.get()));
+    remote_$0 = reinterpret_cast<const char*>(sapi_cstr_$0->GetRemote());
+  }
+  sapi::v::Reg<const char*> sapi_tmp_$0(remote_$0);
+)",
+        param.name);
+    absl::SubstituteAndAppend(&call_args, "sapi_tmp_$0.PtrBoth()", param.name);
+  } else {
+    return;
+  }
+  absl::SubstituteAndAppend(
+      &post_call,
+      "  if ($0 != nullptr) {\n"
+      "    *$0 = sapi::lwbox::GlobalStringRegistry::Instance()->GetOrFetch("
+      "*sandbox, sapi_tmp_$0.GetValue());\n"
+      "  }\n",
+      param.name);
+}
+
+// Emits a pointer to one unannotated struct as `sapi::v::Struct<T>`, which
+// copies the struct into the sandbox and back as its direction requires.
+void EmitSingletonStructBufferParam(const ir::Parameter& param,
+                                    const ir::BufferParam& buf,
+                                    std::string& pre_call,
+                                    std::string& call_args,
+                                    std::string& post_call) {
+  // Single unannotated struct pointers (`Singleton`) use `sapi::v::Struct<T>`,
+  // which owns a stack-allocated `T` value (`sapi_tmp_<param>.data()`). On
+  // `kOut`, value-initialize with `(T){}` instead of reading `*<param>` so
+  // callers passing an uninitialized output struct do not copy indeterminate
+  // bytes; on `kIn`/`kInOut`, copy `*<param>` when non-null. On
+  // `kOut`/`kInOut`, post-call writes back
+  // `*<param> = sapi_tmp_<param>.data()`.
+  //
+  // All explicitly sized or retained struct buffers (`ElemCount`, `ByteCount`,
+  // `SizedByBinding`, `*SizedByOutparam`, `retain_and_bind`) intentionally use
+  // the generic `sapi::v::Array<char>` byte-buffer path instead of
+  // `sapi::v::Array<T>` (see `EmitBufferParam` for safety invariants).
+  std::string struct_type = param.type.unqualified_pointee_type_name();
+  // An `out_ptr` struct with `SANDBOX_OPAQUE_PTR` fields starts zeroed in the
+  // sandbox. Thus, an early return of the sandboxee gives null opaque pointers
+  // to the host instead of uninitialized sandbox memory.
+  const bool is_out = buf.direction == PointerDir::kOut;
+  const bool zero_fill_out = is_out && buf.has_sandbox_opaque_fields;
+  const std::string init_expr =
+      is_out ? absl::Substitute("($0){}", struct_type)
+             : absl::Substitute("$0 != nullptr ? *$0 : ($1){}", param.name,
+                                struct_type);
+  absl::SubstituteAndAppend(&pre_call,
+                            "  sapi::v::Struct<$0> sapi_tmp_$1($2);\n",
+                            struct_type, param.name, init_expr);
+  // `(T){}` runs the default member initializers of a C++ record, so zero the
+  // bytes that go to the sandboxee.
+  if (zero_fill_out) {
+    absl::SubstituteAndAppend(
+        &pre_call,
+        "  memset(static_cast<void*>(sapi_tmp_$0.mutable_data()), 0, "
+        "sizeof($1));\n",
+        param.name, struct_type);
+  }
+  absl::SubstituteAndAppend(
+      &call_args, "$0 == nullptr ? nullptr : sapi_tmp_$0.$1", param.name,
+      SyncPtrMethod(buf.direction, /*force_both_on_out=*/zero_fill_out));
+  if (buf.direction == PointerDir::kOut ||
+      buf.direction == PointerDir::kInOut) {
+    absl::SubstituteAndAppend(&post_call,
+                              "  if ($0 != nullptr) {\n"
+                              "    *$0 = sapi_tmp_$0.data();\n"
+                              "  }\n",
+                              param.name);
+  }
+}
+
+// Emits a buffer with `retain_and_bind`. The buffer is copied into sandbox
+// memory that outlives the call (and back after the call for an output
+// buffer), and `RetainPointer` records the allocation and its size for the
+// context object.
+void EmitRetainedBufferParam(const ir::Parameter& param,
+                             const ir::BufferParam& buf,
+                             absl::string_view cap_expr, std::string& pre_call,
+                             std::string& call_args, std::string& post_call) {
+  std::string size_expr = GetParamSizeAsBytesExpr(param, buf);
+  const bool is_deref_outparam = IsSizeBasedOnDerefOutParam(buf);
+  // See `EmitSingletonStructBufferParam`.
+  const bool zero_fill_out =
+      buf.direction == PointerDir::kOut && buf.has_sandbox_opaque_fields;
+  absl::SubstituteAndAppend(
+      &pre_call,
+      "  const size_t sapi_cap_$0 = ($0 != nullptr) ? ($1) : 0;\n"
+      "  sapi::v::RemotePtr sapi_tmp_$0(nullptr);\n"
+      "  if ($0 != nullptr) {\n"
+      "    void* sapi_sb_ptr = nullptr;\n"
+      "    sandbox->Check(\n"
+      "        sandbox->rpc_channel()->Allocate(sapi_cap_$0, &sapi_sb_ptr));\n"
+      "    sapi_tmp_$0 = sapi::v::RemotePtr(sapi_sb_ptr);\n"
+      "  }\n",
+      param.name, cap_expr);
+  // For `zero_fill_out`, zero the full capacity and copy all of it in: the
+  // outparam size is not set before the call.
+  if (zero_fill_out) {
+    absl::SubstituteAndAppend(&pre_call,
+                              "  if ($0 != nullptr && sapi_cap_$0 > 0) {\n"
+                              "    memset(reinterpret_cast<char*>($0), 0,\n"
+                              "           sapi_cap_$0);\n"
+                              "  }\n",
+                              param.name);
+  }
+  if (buf.direction == PointerDir::kIn || buf.direction == PointerDir::kInOut ||
+      zero_fill_out) {
+    if (is_deref_outparam && !zero_fill_out) {
+      absl::SubstituteAndAppend(
+          &pre_call,
+          "  if ($0 != nullptr) {\n"
+          "    const size_t sapi_init_size_$0 = $1;\n"
+          "    CHECK_LE(sapi_init_size_$0, sapi_cap_$0);\n"
+          "    if (sapi_init_size_$0 > 0) {\n"
+          "      sandbox->Check(\n"
+          "          sandbox->rpc_channel()\n"
+          "              ->CopyToSandbox(\n"
+          "                  sapi_tmp_$0.GetRemoteValue(),\n"
+          "                  absl::MakeSpan(reinterpret_cast<const "
+          "char*>($0),\n"
+          "                                 sapi_init_size_$0))\n"
+          "              .status());\n"
+          "    }\n"
+          "  }\n",
+          param.name, size_expr);
+    } else {
+      absl::SubstituteAndAppend(
+          &pre_call,
+          "  if ($0 != nullptr && sapi_cap_$0 > 0) {\n"
+          "    sandbox->Check(\n"
+          "        sandbox->rpc_channel()\n"
+          "            ->CopyToSandbox(sapi_tmp_$0.GetRemoteValue(),\n"
+          "                            absl::MakeSpan(reinterpret_cast<const "
+          "char*>($0),\n"
+          "                                           sapi_cap_$0))\n"
+          "            .status());\n"
+          "  }\n",
+          param.name);
+    }
+  }
+  absl::SubstituteAndAppend(
+      &call_args, "$0 == nullptr ? nullptr : &sapi_tmp_$0", param.name);
+  if (buf.direction == PointerDir::kOut ||
+      buf.direction == PointerDir::kInOut) {
+    absl::SubstituteAndAppend(
+        &post_call,
+        "  if (sapi_tmp_$0.GetRemoteValue() != 0) {\n"
+        "    const size_t sapi_post_size_$0 = $1;\n"
+        "    CHECK_LE(sapi_post_size_$0, sapi_cap_$0);\n"
+        "    if (sapi_post_size_$0 > 0) {\n"
+        "      sapi::lwbox::SyncFromSandboxToHost(\n"
+        "          *sandbox, sapi_tmp_$0.GetRemoteValue(),\n"
+        "          reinterpret_cast<void*>($0), sapi_post_size_$0);\n"
+        "    }\n"
+        "  }\n",
+        param.name, size_expr);
+  }
+  if (param.type.is_pointer()) {
+    std::string ctx_name =
+        ResolveContextName(buf.context_bound.retain_and_bind->context);
+    absl::SubstituteAndAppend(
+        &post_call,
+        "  if (sapi_tmp_$0.GetRemoteValue() != 0 && $1 != nullptr) {\n"
+        "    sapi::lwbox::ContextBindingRegistry::Instance()->RetainPointer(\n"
+        "        *sandbox, $1, \"$2\", sapi_tmp_$0.GetRemoteValue(), "
+        "sapi_cap_$0);\n"
+        "  }\n",
+        param.name, ctx_name, buf.context_bound.retain_and_bind->binding_name);
+  }
+}
+
+// Emits a buffer whose size the callee reports through an output parameter
+// (`elem_sized_by_outparam` or `byte_sized_by_outparam`). The buffer is
+// allocated with its full capacity before the call. After the call, the
+// reported size `size_expr` is checked against that capacity, and only that
+// many bytes are copied back.
+void EmitOutparamSizedBufferParam(const ir::Parameter& param,
+                                  const ir::BufferParam& buf,
+                                  absl::string_view size_expr,
+                                  std::string& pre_call, std::string& call_args,
+                                  std::string& post_call) {
+  absl::SubstituteAndAppend(
+      &pre_call,
+      "  if ($0 != nullptr) {\n"
+      "    sandbox->Check(sandbox->Allocate(&sapi_tmp_$0, "
+      "/*automatic_free=*/true));\n"
+      "  }\n",
+      param.name);
+  if (buf.direction == PointerDir::kInOut || buf.direction == PointerDir::kIn) {
+    absl::SubstituteAndAppend(
+        &pre_call,
+        "  if ($0 != nullptr) {\n"
+        "    sandbox->Check(sandbox->rpc_channel()->CopyToSandbox(\n"
+        "        reinterpret_cast<uintptr_t>(sapi_tmp_$0.GetRemote()),\n"
+        "        absl::MakeSpan(reinterpret_cast<const char*>($0), "
+        "$1)).status());\n"
+        "  }\n",
+        param.name, size_expr);
+  } else if (buf.direction == PointerDir::kOut &&
+             buf.has_sandbox_opaque_fields) {
+    // See `EmitSingletonStructBufferParam`. Zero the full capacity: the
+    // outparam size is not set before the call.
+    absl::SubstituteAndAppend(
+        &pre_call,
+        R"(  if ($0 != nullptr && sapi_tmp_$0.GetSize() > 0) {
+    memset(reinterpret_cast<char*>($0), 0, sapi_tmp_$0.GetSize());
+    sandbox->Check(sandbox->rpc_channel()->CopyToSandbox(
+        reinterpret_cast<uintptr_t>(sapi_tmp_$0.GetRemote()),
+        absl::MakeSpan(reinterpret_cast<const char*>($0),
+                       sapi_tmp_$0.GetSize())).status());
+  }
+)",
+        param.name);
+  }
+  absl::SubstituteAndAppend(&call_args,
+                            "$0 == nullptr ? nullptr : sapi_tmp_$0.PtrNone()",
+                            param.name);
+  // Always check against the pre-call capacity captured in
+  // `sapi_tmp_<param>.GetSize()` rather than re-evaluating `cap_expr` after the
+  // sandboxee has run (avoiding TOCTOU when `cap_expr` reads `*len` directly or
+  // through a helper/macro).
+  std::string post_call_cap_expr =
+      absl::Substitute("sapi_tmp_$0.GetSize()", param.name);
+  absl::SubstituteAndAppend(
+      &post_call,
+      "  if ($0 != nullptr) {\n"
+      "    size_t sapi_final_size = $1;\n"
+      "    size_t sapi_cap_size = $2;\n"
+      "    if (sapi_final_size > sapi_cap_size) {\n"
+      "      sandbox->Check(absl::OutOfRangeError(\n"
+      "          absl::StrCat(\"Sandboxee returned size (\", sapi_final_size,\n"
+      "                       \") exceeding capacity (\", sapi_cap_size, "
+      "\") for param $0\")));\n"
+      "    }\n"
+      "    if (sapi_final_size > 0) {\n"
+      "      sandbox->Check(\n"
+      "          sandbox->rpc_channel()\n"
+      "              ->CopyFromSandbox(\n"
+      "                  "
+      "reinterpret_cast<uintptr_t>(sapi_tmp_$0.GetRemote()),\n"
+      "                  absl::MakeSpan(reinterpret_cast<char*>($0), "
+      "sapi_final_size))\n"
+      "              .status());\n"
+      "    }\n"
+      "  }\n",
+      param.name, size_expr, post_call_cap_expr);
+}
+
+// Emits the marshaling code for a buffer parameter. Multi-level pointers, C
+// strings, `copy_from_and_bind_out_ptr` and `retain_and_bind` buffers, single
+// structs and outparam-sized buffers have their own emitters; all other
+// buffers are wrapped in `sapi::v::Array<char>`. `is_outparam_size_sibling`
+// marks a scalar output parameter that holds the size of another buffer;
+// such a scalar is also copied into the sandbox.
+void EmitBufferParam(const ir::Parameter& param, const ir::BufferParam& buf,
+                     std::string& pre_call, std::string& call_args,
+                     std::string& post_call,
+                     bool is_outparam_size_sibling = false) {
+  if (buf.pointee != nullptr) {
+    EmitMultiLevelPointerParam(param, buf, pre_call, call_args, post_call);
+    return;
+  }
+  if (UsesCStringEmission(param, buf)) {
+    EmitCStringBufferParam(param, buf, pre_call, call_args, post_call);
+    return;
+  }
+  if (buf.context_bound.copy_from_and_bind.has_value()) {
+    EmitCopyFromAndBindOutParam(
+        param, param.type.unqualified_pointee_type_name(), buf.direction,
+        *buf.context_bound.copy_from_and_bind, buf.bounds, pre_call, call_args,
+        post_call);
+    return;
+  }
+  if (param.type.is_pointee_record() &&
+      !buf.context_bound.retain_and_bind.has_value() &&
+      std::holds_alternative<ir::bounds::Singleton>(buf.bounds)) {
+    EmitSingletonStructBufferParam(param, buf, pre_call, call_args, post_call);
+    return;
+  }
+
+  std::string cap_expr = GetParamCapacityAsBytesExpr(param, buf);
+  if (buf.context_bound.retain_and_bind.has_value()) {
+    EmitRetainedBufferParam(param, buf, cap_expr, pre_call, call_args,
+                            post_call);
+    return;
+  }
+
+  // Wrap every non-retained buffer (scalars, void*, and sized struct arrays)
+  // in `sapi::v::Array<char>` with the byte capacity `cap_expr` rather than
+  // `sapi::v::Array<T>`:
+  //
+  // 1. Overflow safety: `sapi::v::Array<T>(T*, size_t nelem)` computes
+  //    `total_size_ = nelem * sizeof(T)` with an unchecked `*`. Routing
+  //    `ElemCount` through `cap_expr` emits
+  //    `sandbox->CheckedMultiply(sizeof(*p), (nelem))` so integer overflow
+  //    traps via `CHECK` before allocating or copying.
+  // 2. Strict aliasing & object representation: `arg_converter.cc` enforces
+  //    that buffer pointees are trivially copyable
+  //    (`IsDeeplyTriviallyCopyableType`). Under C++ [basic.lval] and
+  //    [basic.types.general], any trivially copyable `T[N]` object
+  //    representation can be accessed and copied through `char*` / `const
+  //    char*` without violating strict aliasing.
+  // 3. `const_cast` safety: `sapi::v::Array<const T>` already performs
+  //    `SetLocal(const_cast<T*>(arr_))` internally to store `void*` in
+  //    `sapi::v::Var`. Casting away `const` on the pointer is well-defined
+  //    ([expr.const.cast]) because `const` buffers have `PointerDir::kIn`
+  //    (`PtrBefore()`), which only reads `[GetLocal(), GetLocal() + GetSize())`
+  //    via `CopyToSandbox` and never writes through the pointer.
+  // 4. Sandboxee alignment: `sapi::v::Var::Allocate` passes only the byte
+  //    count `GetSize()` to `rpc_channel()->Allocate`, which calls
+  //    `malloc(size)` in the sandboxee (`alignof(std::max_align_t)`),
+  //    independent of `Array`'s element type `T`.
+  absl::SubstituteAndAppend(&pre_call,
+                            "  sapi::v::Array<char> "
+                            "sapi_tmp_$0(const_cast<char*>(reinterpret_cast<"
+                            "const char*>($0)), $1);\n",
+                            param.name, cap_expr);
+
+  if (IsSizeBasedOnDerefOutParam(buf)) {
+    std::string size_expr = GetParamSizeAsBytesExpr(param, buf);
+    EmitOutparamSizedBufferParam(param, buf, size_expr, pre_call, call_args,
+                                 post_call);
+    return;
+  }
+
+  const bool sync_out_as_inout =
+      is_outparam_size_sibling && buf.direction == PointerDir::kOut &&
+      std::holds_alternative<ir::bounds::Singleton>(buf.bounds) &&
+      param.type.is_pointee_arithmetic();
+  // See `EmitSingletonStructBufferParam`. `PtrBoth()` below then copies the
+  // zeroed host buffer to the sandbox.
+  const bool zero_fill_out =
+      buf.direction == PointerDir::kOut && buf.has_sandbox_opaque_fields;
+  if (zero_fill_out) {
+    absl::SubstituteAndAppend(&pre_call,
+                              "  if ($0 != nullptr) {\n"
+                              "    memset(reinterpret_cast<char*>($0), 0, "
+                              "sapi_tmp_$0.GetSize());\n"
+                              "  }\n",
+                              param.name);
+  }
+  absl::SubstituteAndAppend(
+      &call_args, "$0 == nullptr ? nullptr : sapi_tmp_$0.$1", param.name,
+      SyncPtrMethod(buf.direction, sync_out_as_inout || zero_fill_out));
+  if (buf.direction == PointerDir::kInOut &&
+      std::holds_alternative<ir::bounds::NullTerminated>(buf.bounds)) {
+    // Security invariant: ensure an in-place mutated null-terminated buffer
+    // remains null-terminated on the host even if the sandboxee overwrote the
+    // trailing sentinel.
+    absl::SubstituteAndAppend(
+        &post_call,
+        "  if ($0 != nullptr && sapi_tmp_$0.GetSize() >= sizeof(*$0)) {\n"
+        "    memset(reinterpret_cast<char*>($0) + sapi_tmp_$0.GetSize() - "
+        "sizeof(*$0),\n"
+        "           0, sizeof(*$0));\n"
+        "  }\n",
+        param.name);
+  }
+}
+
 void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
                       std::string& call_args, std::string& post_call,
                       bool is_outparam_size_sibling = false) {
@@ -4583,440 +4980,8 @@ void EmitHostSrcParam(const ir::Parameter& param, std::string& pre_call,
             EmitStructSyncParam(param, sync, pre_call, call_args, post_call);
           },
           [&](const ir::BufferParam& buf) {
-            if (buf.pointee != nullptr) {
-              EmitMultiLevelPointerParam(param, buf, pre_call, call_args,
-                                         post_call);
-              return;
-            }
-            if (UsesCStringEmission(param, buf)) {
-              if (buf.direction == PointerDir::kIn) {
-                // Guard `ConstCStr` construction against null pointers because
-                // its constructor calls `strlen()` unconditionally.
-                absl::SubstituteAndAppend(&pre_call,
-                                          "  std::optional<sapi::v::ConstCStr> "
-                                          "sapi_tmp_$0;\n"
-                                          "  if ($0 != nullptr) {\n"
-                                          "    sapi_tmp_$0.emplace($0);\n"
-                                          "  }\n",
-                                          param.name);
-                absl::SubstituteAndAppend(
-                    &call_args,
-                    "sapi_tmp_$0 ? sapi_tmp_$0->PtrBefore() : nullptr",
-                    param.name);
-              } else if (buf.direction == PointerDir::kOut &&
-                         std::holds_alternative<ir::lifetime::SandboxGlobal>(
-                             buf.lifetime)) {
-                absl::StrAppend(&pre_call,
-                                absl::Substitute("  sapi::v::Reg<const char*> "
-                                                 "sapi_tmp_$0(nullptr);\n",
-                                                 param.name));
-                absl::StrAppend(
-                    &call_args,
-                    absl::Substitute("sapi_tmp_$0.PtrBoth()", param.name));
-                absl::SubstituteAndAppend(
-                    &post_call,
-                    "  if ($0 != nullptr) {\n"
-                    "    *$0 = "
-                    "sapi::lwbox::GlobalStringRegistry::Instance()"
-                    "->GetOrFetch(*sandbox, sapi_tmp_$0.GetValue());\n"
-                    "  }\n",
-                    param.name);
-              } else if (buf.direction == PointerDir::kInOut &&
-                         std::holds_alternative<ir::lifetime::SandboxGlobal>(
-                             buf.lifetime)) {
-                absl::SubstituteAndAppend(
-                    &pre_call,
-                    R"(  std::unique_ptr<sapi::v::ConstCStr> sapi_cstr_$0;
-  const char* remote_$0 = nullptr;
-  if ($0 != nullptr && *$0 != nullptr) {
-    sapi_cstr_$0 = std::make_unique<sapi::v::ConstCStr>(*$0);
-    sandbox->Check(sandbox->Allocate(sapi_cstr_$0.get(),
-                   /*automatic_free=*/true));
-    sandbox->Check(sandbox->TransferToSandboxee(sapi_cstr_$0.get()));
-    remote_$0 = reinterpret_cast<const char*>(sapi_cstr_$0->GetRemote());
-  }
-  sapi::v::Reg<const char*> sapi_tmp_$0(remote_$0);
-)",
-                    param.name);
-                absl::StrAppend(
-                    &call_args,
-                    absl::Substitute("sapi_tmp_$0.PtrBoth()", param.name));
-                absl::SubstituteAndAppend(
-                    &post_call,
-                    "  if ($0 != nullptr) {\n"
-                    "    *$0 = "
-                    "sapi::lwbox::GlobalStringRegistry::Instance()"
-                    "->GetOrFetch(*sandbox, sapi_tmp_$0.GetValue());\n"
-                    "  }\n",
-                    param.name);
-              }
-              return;
-            }
-            // An `out_ptr` struct buffer with `SANDBOX_OPAQUE_PTR` fields
-            // starts zeroed in the sandbox. Thus, an early return of the
-            // sandboxee gives null opaque pointers to the host instead of
-            // uninitialized sandbox memory.
-            const bool zero_fill_out = param.direction() == PointerDir::kOut &&
-                                       buf.has_sandbox_opaque_fields;
-            if (buf.context_bound.copy_from_and_bind.has_value()) {
-              std::string pointee_type =
-                  param.type.unqualified_pointee_type_name();
-              absl::StrAppend(
-                  &pre_call,
-                  absl::Substitute("  sapi::v::Reg<$0> sapi_tmp_$1(nullptr);\n",
-                                   pointee_type, param.name));
-              std::string ptr_access = (buf.direction == PointerDir::kIn)
-                                           ? "PtrBefore()"
-                                           : "PtrBoth()";
-              absl::StrAppend(
-                  &call_args,
-                  absl::Substitute("$0 == nullptr ? nullptr : sapi_tmp_$0.$1",
-                                   param.name, ptr_access));
-              absl::StrAppend(&post_call,
-                              EmitCopyFromAndBindOutPtrCode(
-                                  *buf.context_bound.copy_from_and_bind,
-                                  absl::StrCat("sapi_tmp_", param.name),
-                                  pointee_type, buf.bounds));
-              absl::SubstituteAndAppend(&post_call,
-                                        "  if ($0 != nullptr) {\n"
-                                        "    *$0 = sapi_tmp_$0.GetValue();\n"
-                                        "  }\n",
-                                        param.name);
-            } else if (param.type.is_pointee_record() &&
-                       !buf.context_bound.retain_and_bind.has_value() &&
-                       std::holds_alternative<ir::bounds::Singleton>(
-                           buf.bounds)) {
-              // Single unannotated struct pointers (`Singleton`) use
-              // `sapi::v::Struct<T>`, which owns a stack-allocated `T`
-              // value (`sapi_tmp_<param>.data()`). On `kOut`, value-initialize
-              // with `(T){}` instead of reading `*<param>` so callers passing
-              // an uninitialized output struct do not copy indeterminate bytes;
-              // on `kIn`/`kInOut`, copy `*<param>` when non-null. On
-              // `kOut`/`kInOut`, post-call writes back
-              // `*<param> = sapi_tmp_<param>.data()`.
-              //
-              // All explicitly sized or retained struct buffers
-              // (`ElemCount`, `ByteCount`, `SizedByBinding`,
-              // `*SizedByOutparam`, `retain_and_bind`) intentionally fall
-              // through to the generic `sapi::v::Array<char>` byte-buffer
-              // path below rather than emitting `sapi::v::Array<T>`. See
-              // the comment on `sapi::v::Array<char>` below for why this is
-              // both overflow-safe and well-defined in C++.
-              std::string struct_type =
-                  param.type.unqualified_pointee_type_name();
-              const bool is_out = param.direction() == PointerDir::kOut;
-              absl::StrAppend(
-                  &pre_call,
-                  absl::Substitute(
-                      is_out
-                          ? "  sapi::v::Struct<$0> sapi_tmp_$1(($0){});\n"
-                          : "  sapi::v::Struct<$0> sapi_tmp_$1($1 != nullptr ? "
-                            "*$1 : ($0){});\n",
-                      struct_type, param.name));
-              // `(T){}` runs the default member initializers of a C++
-              // record, so zero the bytes that go to the sandboxee.
-              if (zero_fill_out) {
-                absl::SubstituteAndAppend(
-                    &pre_call,
-                    "  memset(static_cast<void*>(sapi_tmp_$0.mutable_data()), "
-                    "0, sizeof($1));\n",
-                    param.name, struct_type);
-              }
-              std::string ptr_access =
-                  (param.direction() == PointerDir::kIn)
-                      ? "PtrBefore()"
-                      : ((param.direction() == PointerDir::kOut &&
-                          !zero_fill_out)
-                             ? "PtrAfter()"
-                             : "PtrBoth()");
-              absl::StrAppend(
-                  &call_args,
-                  absl::Substitute("$0 == nullptr ? nullptr : sapi_tmp_$0.$1",
-                                   param.name, ptr_access));
-              if (param.direction() == PointerDir::kOut ||
-                  param.direction() == PointerDir::kInOut) {
-                absl::StrAppend(
-                    &post_call,
-                    absl::Substitute("  if ($0 != nullptr) {\n"
-                                     "    *$0 = sapi_tmp_$0.data();\n"
-                                     "  }\n",
-                                     param.name));
-              }
-            } else {
-              std::string cap_expr = GetParamCapacityAsBytesExpr(param, buf);
-              std::string size_expr = GetParamSizeAsBytesExpr(param, buf);
-              bool is_deref_outparam = IsSizeBasedOnDerefOutParam(buf);
-
-              if (buf.context_bound.retain_and_bind.has_value()) {
-                absl::SubstituteAndAppend(
-                    &pre_call,
-                    "  const size_t sapi_cap_$0 = ($0 != nullptr) ? ($1) : 0;\n"
-                    "  sapi::v::RemotePtr sapi_tmp_$0(nullptr);\n"
-                    "  if ($0 != nullptr) {\n"
-                    "    void* sapi_sb_ptr = nullptr;\n"
-                    "    sandbox->Check(\n"
-                    "        sandbox->rpc_channel()->Allocate("
-                    "sapi_cap_$0, &sapi_sb_ptr));\n"
-                    "    sapi_tmp_$0 = sapi::v::RemotePtr(sapi_sb_ptr);\n"
-                    "  }\n",
-                    param.name, cap_expr);
-                // For `zero_fill_out`, zero the full capacity and copy all of
-                // it in: the outparam size is not set before the call.
-                if (zero_fill_out) {
-                  absl::SubstituteAndAppend(
-                      &pre_call,
-                      "  if ($0 != nullptr && sapi_cap_$0 > 0) {\n"
-                      "    memset(reinterpret_cast<char*>($0), 0,\n"
-                      "           sapi_cap_$0);\n"
-                      "  }\n",
-                      param.name);
-                }
-                if (param.direction() == PointerDir::kIn ||
-                    param.direction() == PointerDir::kInOut || zero_fill_out) {
-                  if (is_deref_outparam && !zero_fill_out) {
-                    absl::SubstituteAndAppend(
-                        &pre_call,
-                        "  if ($0 != nullptr) {\n"
-                        "    const size_t sapi_init_size_$0 = $1;\n"
-                        "    CHECK_LE(sapi_init_size_$0, sapi_cap_$0);\n"
-                        "    if (sapi_init_size_$0 > 0) {\n"
-                        "      sandbox->Check(\n"
-                        "          sandbox->rpc_channel()\n"
-                        "              ->CopyToSandbox(\n"
-                        "                  sapi_tmp_$0.GetRemoteValue(),\n"
-                        "                  absl::MakeSpan(\n"
-                        "                      reinterpret_cast<const "
-                        "char*>($0),\n"
-                        "                      sapi_init_size_$0))\n"
-                        "              .status());\n"
-                        "    }\n"
-                        "  }\n",
-                        param.name, size_expr);
-                  } else {
-                    absl::SubstituteAndAppend(
-                        &pre_call,
-                        "  if ($0 != nullptr && sapi_cap_$0 > 0) {\n"
-                        "    sandbox->Check(\n"
-                        "        sandbox->rpc_channel()\n"
-                        "            ->CopyToSandbox("
-                        "sapi_tmp_$0.GetRemoteValue(),\n"
-                        "                            "
-                        "absl::MakeSpan(reinterpret_cast<const char*>($0),\n"
-                        "                                           "
-                        "sapi_cap_$0))\n"
-                        "            .status());\n"
-                        "  }\n",
-                        param.name);
-                  }
-                }
-                absl::StrAppend(
-                    &call_args,
-                    absl::Substitute("$0 == nullptr ? nullptr : &sapi_tmp_$0",
-                                     param.name));
-
-                if (param.direction() == PointerDir::kOut ||
-                    param.direction() == PointerDir::kInOut) {
-                  absl::SubstituteAndAppend(
-                      &post_call,
-                      "  if (sapi_tmp_$0.GetRemoteValue() != 0) {\n"
-                      "    const size_t sapi_post_size_$0 = $1;\n"
-                      "    CHECK_LE(sapi_post_size_$0, sapi_cap_$0);\n"
-                      "    if (sapi_post_size_$0 > 0) {\n"
-                      "      sapi::lwbox::SyncFromSandboxToHost(\n"
-                      "          *sandbox, sapi_tmp_$0.GetRemoteValue(),\n"
-                      "          reinterpret_cast<void*>($0), "
-                      "sapi_post_size_$0);\n"
-                      "    }\n"
-                      "  }\n",
-                      param.name, size_expr);
-                }
-                if (param.type.is_pointer()) {
-                  std::string ctx_name = ResolveContextName(
-                      buf.context_bound.retain_and_bind->context);
-                  absl::SubstituteAndAppend(
-                      &post_call,
-                      "  if (sapi_tmp_$0.GetRemoteValue() != 0 && $1 != "
-                      "nullptr) {\n"
-                      "    sapi::lwbox::ContextBindingRegistry::Instance()->"
-                      "RetainPointer(\n"
-                      "        *sandbox, $1, \"$2\", "
-                      "sapi_tmp_$0.GetRemoteValue(), sapi_cap_$0);\n"
-                      "  }\n",
-                      param.name, ctx_name,
-                      buf.context_bound.retain_and_bind->binding_name);
-                }
-              } else {
-                // Wrap every non-retained buffer (scalars, void*, and
-                // sized struct arrays) in `sapi::v::Array<char>` with the
-                // byte capacity `cap_expr` rather than `sapi::v::Array<T>`:
-                //
-                // 1. Overflow safety: `sapi::v::Array<T>(T*, size_t nelem)`
-                //    computes `total_size_ = nelem * sizeof(T)` with an
-                //    unchecked `*`. Routing `ElemCount` through `cap_expr`
-                //    emits `sandbox->CheckedMultiply(sizeof(*p), (nelem))`
-                //    so integer overflow traps via `CHECK` before
-                //    allocating or copying.
-                // 2. Strict aliasing & object representation:
-                //    `arg_converter.cc` enforces that buffer pointees are
-                //    trivially copyable (`IsDeeplyTriviallyCopyableType`).
-                //    Under C++ [basic.lval] and [basic.types.general], any
-                //    trivially copyable `T[N]` object representation can be
-                //    accessed and copied through `char*` / `const char*`
-                //    without violating strict aliasing.
-                // 3. `const_cast` safety: `sapi::v::Array<const T>` already
-                //    performs `SetLocal(const_cast<T*>(arr_))` internally
-                //    to store `void*` in `sapi::v::Var`. Casting away
-                //    `const` on the pointer is well-defined
-                //    ([expr.const.cast]) because `const` buffers have
-                //    `PointerDir::kIn`
-                //    (`PtrBefore()`), which only reads `[GetLocal(),
-                //    GetLocal() + GetSize())` via `CopyToSandbox` and never
-                //    writes through the pointer.
-                // 4. Sandboxee alignment: `sapi::v::Var::Allocate` passes
-                //    only the byte count `GetSize()` to
-                //    `rpc_channel()->Allocate`, which calls `malloc(size)`
-                //    in the sandboxee (`alignof(std::max_align_t)`),
-                //    independent of `Array`'s element type `T`.
-                absl::StrAppend(
-                    &pre_call,
-                    absl::Substitute(
-                        "  sapi::v::Array<char> "
-                        "sapi_tmp_$0(const_cast<char*>(reinterpret_cast<"
-                        "const char*>($0)), $1);\n",
-                        param.name, cap_expr));
-
-                if (is_deref_outparam) {
-                  absl::StrAppend(
-                      &pre_call,
-                      absl::Substitute(
-                          "  if ($0 != nullptr) {\n"
-                          "    "
-                          "sandbox->Check(sandbox->Allocate(&sapi_tmp_$0, "
-                          "/*automatic_free=*/true));\n"
-                          "  }\n",
-                          param.name));
-                  if (param.direction() == PointerDir::kInOut ||
-                      param.direction() == PointerDir::kIn) {
-                    absl::StrAppend(
-                        &pre_call,
-                        absl::Substitute(
-                            "  if ($0 != nullptr) {\n"
-                            "    "
-                            "sandbox->Check("
-                            "sandbox->rpc_channel()->CopyToSandbox(\n"
-                            "        "
-                            "reinterpret_cast<uintptr_t>("
-                            "sapi_tmp_$0.GetRemote()),\n"
-                            "        absl::MakeSpan(reinterpret_cast<const "
-                            "char*>($0), "
-                            "$1)).status());\n"
-                            "  }\n",
-                            param.name, size_expr));
-                  } else if (zero_fill_out) {
-                    // Zero the full capacity: the outparam size is not set
-                    // before the call.
-                    absl::SubstituteAndAppend(
-                        &pre_call,
-                        R"(  if ($0 != nullptr && sapi_tmp_$0.GetSize() > 0) {
-    memset(reinterpret_cast<char*>($0), 0, sapi_tmp_$0.GetSize());
-    sandbox->Check(sandbox->rpc_channel()->CopyToSandbox(
-        reinterpret_cast<uintptr_t>(sapi_tmp_$0.GetRemote()),
-        absl::MakeSpan(reinterpret_cast<const char*>($0),
-                       sapi_tmp_$0.GetSize())).status());
-  }
-)",
-                        param.name);
-                  }
-                  absl::StrAppend(
-                      &call_args,
-                      absl::Substitute(
-                          "$0 == nullptr ? nullptr : sapi_tmp_$0.PtrNone()",
-                          param.name));
-                  // Always check against the pre-call capacity captured in
-                  // `sapi_tmp_<param>.GetSize()` rather than re-evaluating
-                  // `cap_expr` after the sandboxee has run (avoiding TOCTOU
-                  // when `cap_expr` reads `*len` directly or through a
-                  // helper/macro).
-                  std::string post_call_cap_expr =
-                      absl::Substitute("sapi_tmp_$0.GetSize()", param.name);
-                  absl::StrAppend(
-                      &post_call,
-                      absl::Substitute(
-                          "  if ($0 != nullptr) {\n"
-                          "    size_t sapi_final_size = $1;\n"
-                          "    size_t sapi_cap_size = $2;\n"
-                          "    if (sapi_final_size > sapi_cap_size) {\n"
-                          "      sandbox->Check(absl::OutOfRangeError(\n"
-                          "          absl::StrCat(\"Sandboxee returned size "
-                          "(\", sapi_final_size,\n"
-                          "                       \") exceeding capacity "
-                          "(\", "
-                          "sapi_cap_size, \") for param $0\")));\n"
-                          "    }\n"
-                          "    if (sapi_final_size > 0) {\n"
-                          "      sandbox->Check(\n"
-                          "          sandbox->rpc_channel()\n"
-                          "              ->CopyFromSandbox(\n"
-                          "                  "
-                          "reinterpret_cast<uintptr_t>(sapi_tmp_$0."
-                          "GetRemote()),\n"
-                          "                  "
-                          "absl::MakeSpan("
-                          "reinterpret_cast<char*>($0), sapi_final_size))\n"
-                          "              .status());\n"
-                          "    }\n"
-                          "  }\n",
-                          param.name, size_expr, post_call_cap_expr));
-                } else {
-                  const bool sync_out_as_inout =
-                      is_outparam_size_sibling &&
-                      param.direction() == PointerDir::kOut &&
-                      std::holds_alternative<ir::bounds::Singleton>(
-                          buf.bounds) &&
-                      param.type.is_pointee_arithmetic();
-                  if (zero_fill_out) {
-                    // `PtrBoth()` below then copies the zeroed host buffer
-                    // to the sandbox.
-                    absl::SubstituteAndAppend(
-                        &pre_call,
-                        "  if ($0 != nullptr) {\n"
-                        "    memset(reinterpret_cast<char*>($0), 0, "
-                        "sapi_tmp_$0.GetSize());\n"
-                        "  }\n",
-                        param.name);
-                  }
-                  std::string ptr_access =
-                      (param.direction() == PointerDir::kIn)
-                          ? "PtrBefore()"
-                          : ((param.direction() == PointerDir::kOut &&
-                              !sync_out_as_inout && !zero_fill_out)
-                                 ? "PtrAfter()"
-                                 : "PtrBoth()");
-                  absl::StrAppend(
-                      &call_args,
-                      absl::Substitute(
-                          "$0 == nullptr ? nullptr : sapi_tmp_$0.$1",
-                          param.name, ptr_access));
-                  if (param.direction() == PointerDir::kInOut &&
-                      std::holds_alternative<ir::bounds::NullTerminated>(
-                          buf.bounds)) {
-                    // Security invariant: ensure an in-place mutated
-                    // null-terminated buffer remains null-terminated on the
-                    // host even if the sandboxee overwrote the trailing
-                    // sentinel.
-                    absl::SubstituteAndAppend(
-                        &post_call,
-                        "  if ($0 != nullptr && sapi_tmp_$0.GetSize() >= "
-                        "sizeof(*$0)) {\n"
-                        "    memset(reinterpret_cast<char*>($0) + "
-                        "sapi_tmp_$0.GetSize() - sizeof(*$0),\n"
-                        "           0, sizeof(*$0));\n"
-                        "  }\n",
-                        param.name);
-                  }
-                }
-              }
-            }
+            EmitBufferParam(param, buf, pre_call, call_args, post_call,
+                            is_outparam_size_sibling);
           },
           [&](const auto& p) {
             using T = std::decay_t<decltype(p)>;
