@@ -792,48 +792,6 @@ absl::Status CheckCallbackParamAnnotations(const clang::ASTContext& context,
       cb_param_name, cb_param_type.getAsString()));
 }
 
-// Extracts the names and declarations of a callback's parameters from the
-// type source info of `param`, which must be a function pointer or functor.
-absl::Status ExtractCallbackParams(
-    const clang::ParmVarDecl& param, std::vector<std::string>& param_names,
-    std::vector<const clang::ParmVarDecl*>& param_decls) {
-  // Details: the Clang Type does not include the parameter names (more of
-  // a canonical type). However, the TypeSourceInfo and TypeLoc does let us
-  // retrieve that information.
-  auto* type_source_info = param.getTypeSourceInfo();
-  if (!type_source_info) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "callback $0 does not have type source info", param.getName().str()));
-  }
-  std::optional<clang::FunctionProtoTypeLoc> ftl =
-      ast::GetFunctionProtoTypeLoc(type_source_info);
-  if (!ftl.has_value()) {
-    return absl::InvalidArgumentError(
-        absl::Substitute("callback $0 does not have a function proto type loc",
-                         param.getName().str()));
-  }
-  param_names.reserve(ftl->getNumParams());
-  param_decls.reserve(ftl->getNumParams());
-  for (unsigned i = 0; i < ftl->getNumParams(); ++i) {
-    clang::ParmVarDecl* cb_param = ftl->getParam(i);
-    if (!cb_param) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "callback $0 does not have param $1", param.getName().str(), i));
-    }
-    // Check for the optional param names in a function pointer / function type.
-    // If not present, falls back to generic names (cb_arg0, cb_arg1, ...).
-    std::string param_name;
-    if (!cb_param->getName().empty()) {
-      param_name = cb_param->getNameAsString();
-    } else {
-      param_name = absl::StrFormat("cb_arg%u", i);
-    }
-    param_names.push_back(param_name);
-    param_decls.push_back(cb_param);
-  }
-  return absl::OkStatus();
-}
-
 // Recovers the C++ string form from a canonical type name normalized by
 // QualTypeToTypeInfo, which spells these as exactly "std::string",
 // "std::string&", "const std::string&" or "std::string_view". Pointers to
@@ -1445,44 +1403,40 @@ const CallbackTypedef* LookupCallbackTypedef(
     return nullptr;
   }
   auto it = conv_ctx.callback_typedefs.find(td->getNameAsString());
-  if (it == conv_ctx.callback_typedefs.end()) {
-    return nullptr;
-  }
-  return &it->second;
+  return it != conv_ctx.callback_typedefs.end() ? &it->second : nullptr;
 }
 
 // Collects the annotations for each parameter of a callback (from `cb_typedef`
-// if non-null, or parsed from `cb_decls` otherwise) and validates them against
-// the parameter types in `cb_decls`.
+// if non-null, or parsed from `extracted_params` otherwise) and validates them
+// against the parameter types in `extracted_params`.
 absl::StatusOr<std::vector<Annotations>> ResolveCallbackParamAnnotations(
-    absl::string_view name, const std::vector<std::string>& cb_param_names,
-    const std::vector<const clang::ParmVarDecl*>& cb_decls,
+    absl::string_view name,
+    const std::vector<ast::ExtractedParam>& extracted_params,
     const CallbackTypedef* cb_typedef, const ConversionContext& conv_ctx) {
   std::vector<Annotations> result;
-  result.reserve(cb_decls.size());
-  for (size_t i = 0; i < cb_decls.size(); ++i) {
+  result.reserve(extracted_params.size());
+  for (size_t i = 0; i < extracted_params.size(); ++i) {
     Annotations ann;
     if (cb_typedef != nullptr) {
       ann = cb_typedef->params[i].annotations;
     } else {
-      ABSL_ASSIGN_OR_RETURN(ann,
-                            ParseAnnotations(cb_param_names[i], cb_decls[i]));
+      ABSL_ASSIGN_OR_RETURN(ann, ParseAnnotations(extracted_params[i].name,
+                                                  extracted_params[i].decl));
     }
-    if (!ann.pointee_contract.has_value()) {
-      if (const clang::TypedefNameDecl* pt_td =
-              FindPointeeTypedef(cb_decls[i]->getType())) {
-        if (conv_ctx.pointee_contracts.contains(pt_td->getNameAsString())) {
-          ann.pointee_contract = pt_td->getNameAsString();
-        }
-      }
-    }
+    MaybeAttachPointeeContract(extracted_params[i].decl->getType(), conv_ctx,
+                               ann);
     ABSL_RETURN_IF_ERROR(CheckCallbackParamAnnotations(
-        cb_decls[i]->getASTContext(), name, cb_param_names[i], ann,
-        cb_decls[i]->getType(), conv_ctx));
+        extracted_params[i].decl->getASTContext(), name,
+        extracted_params[i].name, ann, extracted_params[i].decl->getType(),
+        conv_ctx));
     result.push_back(std::move(ann));
   }
   return result;
 }
+
+absl::StatusOr<ir::Parameter> ConvertParameterToIR(
+    absl::string_view name, clang::QualType type, const ParamSource& source,
+    const ConversionContext& conv_ctx);
 
 // Infers deep `StructSync` entries automatically from `SANDBOX_ANNOTATE_STRUCT`
 // member annotations when `type` is a single struct pointer, sized struct
@@ -1851,6 +1805,326 @@ absl::Status ValidateBufferPointeeType(absl::string_view name,
                                        type->getPointeeType(), conv_ctx)) {
       return absl::InvalidArgumentError(absl::Substitute(
           "return pointer $0 has unsupported pointee type", name));
+    }
+  }
+  return absl::OkStatus();
+}
+
+// Converts a callback parameter or return value to IR. A callback passed
+// into the sandbox becomes a `CallbackParam`; a callback that the sandbox
+// hands back becomes a `SandboxeeCallbackParam`, which requires a
+// reverse-capable callback `typedef`.
+absl::StatusOr<ir::ParameterPayload> ConvertCallbackToIR(
+    absl::string_view name, clang::QualType type, const ParamSource& source,
+    const Annotations& ann, const ConversionContext& conv_ctx) {
+  const clang::ASTContext* ast_ctx = GetASTContext(source);
+  // Check ABI compatibility before resolving annotations or typedefs.
+  // Callbacks without a function prototype (`FunctionNoProtoType`) are
+  // rejected below by `ast::ExtractFunctionProtoParams`.
+  if (ast_ctx != nullptr) {
+    if (const clang::FunctionProtoType* proto = ast::GetFunctionProtoType(type);
+        proto != nullptr) {
+      ABSL_RETURN_IF_ERROR(
+          CheckCallbackSignatureIsCallable(name, *ast_ctx, *proto));
+    }
+  }
+
+  const clang::ParmVarDecl* param = std::visit(
+      absl::Overload{
+          [](const FunctionParamSource& s) { return s.decl; },
+          [](const CallbackParamSource& s) { return s.decl; },
+          [](const FunctionReturnSource&) -> const clang::ParmVarDecl* {
+            return nullptr;
+          },
+          [](const CallbackReturnSource&) -> const clang::ParmVarDecl* {
+            return nullptr;
+          },
+          [](const PointeeContractSource&) -> const clang::ParmVarDecl* {
+            return nullptr;
+          },
+      },
+      source);
+
+  if (param == nullptr) {
+    // No `ParmVarDecl`, so this callback is being handed back rather than
+    // passed in. There is nothing here to read the callback's own parameter
+    // names and annotations from, which is exactly the gap a callback typedef
+    // fills, and the invoker built from that typedef is what would make
+    // the call. So a callback typedef is required, and is also the only thing
+    // worth recording.
+    std::string template_name;
+    if (ast::GetFunctorUnderlyingFunctionType(type, template_name) != nullptr) {
+      // A functor is an object with captured state that only means anything
+      // in the address space that built it, so there is nothing a thunk
+      // could stand in for.
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 hands back C++ functor '$1', which is not supported. Only a "
+          "plain function pointer can be replaced by a host thunk",
+          name, template_name));
+    }
+    if (std::holds_alternative<CallbackReturnSource>(source)) {
+      // A callback typedef describes one callback, not a callback that
+      // itself hands back another callback.
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0: a callback that hands back another callback is not supported",
+          name));
+    }
+    const clang::TypedefNameDecl* td = FindCallbackTypedef(type);
+    if (td == nullptr) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 hands back a callback, so its return type must be a callback "
+          "typedef: a return has no parameter declarations to read the "
+          "callback's annotations from",
+          name));
+    }
+    const CallbackTypedef* cb_typedef = LookupCallbackTypedef(type, conv_ctx);
+    if (cb_typedef == nullptr) {
+      if (!HasSandboxAnnotations(*td)) {
+        ABSL_RETURN_IF_ERROR(ParseCallbackTypedef(*td).status());
+      }
+      return absl::InvalidArgumentError(
+          absl::Substitute("$0 references unknown callback typedef $1", name,
+                           td->getNameAsString()));
+    }
+    if (!cb_typedef->no_reverse_reason.empty()) {
+      return absl::InvalidArgumentError(
+          absl::Substitute("$0 hands back a callback, but $1", name,
+                           cb_typedef->no_reverse_reason));
+    }
+    return ir::SandboxeeCallbackParam{.typedef_name = cb_typedef->name};
+  }
+
+  ir::CallbackParam cb;
+  // Resolve any referenced callback `typedef` first so all callback-return
+  // and callback-parameter annotations below come from a single source.
+  const CallbackTypedef* cb_typedef =
+      LookupCallbackTypedef(param->getType(), conv_ctx);
+  if (cb_typedef == nullptr) {
+    if (const clang::TypedefNameDecl* td =
+            FindCallbackTypedef(param->getType());
+        td != nullptr && !HasSandboxAnnotations(*td)) {
+      ABSL_RETURN_IF_ERROR(ParseCallbackTypedef(*td).status());
+    }
+  } else if (cb_typedef->no_reverse_reason.empty()) {
+    cb.typedef_name = cb_typedef->name;
+  }
+
+  // Only a callback `typedef` can specify annotations for a callback's
+  // return value; `CheckParsedAnnotations` rejects pointer-returning
+  // callbacks that do not reference a typedef.
+  const Annotations kNoReturnAnnotations;
+  const Annotations& return_ann = cb_typedef != nullptr
+                                      ? cb_typedef->return_annotations
+                                      : kNoReturnAnnotations;
+  cb.uninitialized = return_ann.uninitialized;
+  cb.idempotent =
+      cb_typedef != nullptr ? cb_typedef->idempotent : ann.callback_idempotent;
+
+  ABSL_ASSIGN_OR_RETURN(std::vector<ast::ExtractedParam> extracted_params,
+                        ast::ExtractFunctionProtoParams(
+                            param->getTypeSourceInfo(),
+                            absl::StrCat("callback ", param->getName().str())));
+  if (cb_typedef != nullptr) {
+    for (size_t i = 0; i < extracted_params.size(); ++i) {
+      extracted_params[i].name = cb_typedef->params[i].name;
+    }
+  }
+  ABSL_ASSIGN_OR_RETURN(const std::vector<Annotations> cb_annotations,
+                        ResolveCallbackParamAnnotations(name, extracted_params,
+                                                        cb_typedef, conv_ctx));
+  cb.callback_parameters.reserve(extracted_params.size());
+  for (size_t i = 0; i < extracted_params.size(); ++i) {
+    ABSL_ASSIGN_OR_RETURN(
+        ir::Parameter cb_param,
+        ConvertParameterToIR(
+            extracted_params[i].name, extracted_params[i].decl->getType(),
+            CallbackParamSource{extracted_params[i].decl, cb_annotations[i]},
+            conv_ctx));
+    cb.callback_parameters.push_back(std::move(cb_param));
+  }
+
+  clang::QualType cb_return_qual_type;
+  std::string template_name;
+  if (const auto* functor_type = ast::GetFunctorUnderlyingFunctionType(
+          param->getType(), template_name)) {
+    cb.functor_template_name = template_name;
+    cb_return_qual_type = functor_type->getReturnType();
+  } else if (param->getType()->isFunctionPointerType()) {
+    const auto* function_type =
+        param->getType()->getPointeeType()->getAs<clang::FunctionProtoType>();
+    if (function_type == nullptr) {
+      // Unreachable in practice: `ast::ExtractFunctionProtoParams` above
+      // already requires a `FunctionProtoTypeLoc`. Kept so that a
+      // prototype-less callback can never silently lose its return value.
+      return absl::InvalidArgumentError(
+          absl::Substitute("callback $0 does not have a prototype", name));
+    }
+    cb_return_qual_type = function_type->getReturnType();
+  }
+  if (!cb_return_qual_type.isNull() && !cb_return_qual_type->isVoidType()) {
+    ABSL_ASSIGN_OR_RETURN(
+        ir::Parameter cb_ret_param,
+        ConvertParameterToIR("return_val", cb_return_qual_type,
+                             CallbackReturnSource{return_ann}, conv_ctx));
+    cb.return_value = std::make_shared<ir::Parameter>(std::move(cb_ret_param));
+  }
+  return cb;
+}
+
+// Converts a C++ string parameter or return value (`std::string`, a
+// reference to one, `std::string_view`, or a pointer to `std::string`) to
+// IR and checks its direction.
+absl::StatusOr<ir::CppStringParam> ConvertCppStringToIR(
+    absl::string_view name, const ir::TypeInfo& type_info,
+    const Annotations& ann, bool is_return_value) {
+  ir::CppStringParam cpp_str;
+  cpp_str.form = type_info.is_pointer()
+                     ? ir::CppStringParam::Form::kPointer
+                     : CppStringForm(type_info.canonical_name);
+  // For `const std::string*` it is the pointee that is const, not the
+  // pointer itself, and only the pointee's const-ness says whether the
+  // string may be written back after the call.
+  cpp_str.is_const =
+      type_info.is_pointer() ? type_info.pointee->is_const : type_info.is_const;
+  // Only a form the callee can write through defaults to kInOut. In practice
+  // a string pointer always arrives with an explicit direction already: a
+  // regular parameter without one is rejected by `ValidateParamAnnotations`,
+  // a callback parameter has one defaulted from its pointee, and a pointer
+  // return is rejected just below. The kPointer term therefore never decides
+  // anything today; it is kept so the fallback stays correct, rather than
+  // silently read-only, if that validation is ever relaxed.
+  PointerDir default_dir =
+      (!cpp_str.is_const &&
+       (cpp_str.form == ir::CppStringParam::Form::kPointer ||
+        cpp_str.form == ir::CppStringParam::Form::kReference))
+          ? PointerDir::kInOut
+          : PointerDir::kIn;
+  cpp_str.direction = ann.ptr_dir.value_or(default_dir);
+  // A const string cannot be written back, so an out direction on one is a
+  // contradiction. Honoring it would emit glue that copies out through a
+  // pointer-to-const.
+  if (cpp_str.is_const && cpp_str.direction != PointerDir::kIn) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "argument $0: a const C++ string cannot be an output parameter", name));
+  }
+  // A C++ string return is marshalled back through a LenVal buffer and
+  // materialized as a fresh std::string on the host. Only a by-value return
+  // can own that string: a reference, std::string_view or pointer return
+  // would have to refer to a temporary that dies with the wrapper.
+  if (is_return_value && cpp_str.form != ir::CppStringParam::Form::kValue) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "return value $0 returns a C++ string indirectly. Only returning "
+        "std::string by value is supported.",
+        name));
+  }
+  return cpp_str;
+}
+
+// Appends to `out` the callback fields of `record_decl` and of the records
+// that it contains by value (nested structs and anonymous members), and
+// rejects callback fields that cannot be translated, such as callback fields
+// in unions or arrays.
+absl::Status CollectStructCallbackFields(
+    absl::string_view param_name, const clang::RecordDecl& record_decl,
+    absl::string_view prefix, bool in_array, bool in_union,
+    bool shallow_struct_sync, const ConversionContext& conv_ctx,
+    std::vector<ir::StructCallbackField>& out) {
+  const clang::RecordDecl* def = record_decl.getDefinition();
+  if (def == nullptr) {
+    return absl::OkStatus();
+  }
+  const RecordAnnotations* rec_ann = conv_ctx.FindRecord(*def);
+  std::string bad_union_field;
+  if (def->isUnion() &&
+      HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "pointer argument $0 has unsupported pointee type: union '$1' field $2 "
+        "cannot carry synchronized buffer, malloc, or callback annotations",
+        param_name, def->getNameAsString(), bad_union_field));
+  }
+  const bool fields_in_union = in_union || def->isUnion();
+  for (const clang::FieldDecl* field : def->fields()) {
+    const bool field_in_array = in_array || field->getType()->isArrayType();
+    clang::QualType base_field_type =
+        field->getASTContext().getBaseElementType(field->getType());
+    if (field->isAnonymousStructOrUnion() || field->getName().empty()) {
+      if (const auto* anon_rec = base_field_type->getAsRecordDecl()) {
+        ABSL_RETURN_IF_ERROR(CollectStructCallbackFields(
+            param_name, *anon_rec, prefix, field_in_array, fields_in_union,
+            shallow_struct_sync, conv_ctx, out));
+      }
+      continue;
+    }
+    std::string member_path = absl::StrCat(prefix, field->getNameAsString());
+    const DataMemberAnnotations* member_ann =
+        rec_ann != nullptr ? rec_ann->FindMember(field->getName()) : nullptr;
+    const bool is_opaque_member =
+        member_ann != nullptr &&
+        member_ann->ptr_dir == PointerDir::kSandboxOpaque;
+    const bool has_callback_typedef =
+        member_ann != nullptr && member_ann->callback_typedef.has_value();
+
+    if (has_callback_typedef) {
+      std::string field_label = absl::Substitute(
+          "field $0 of '$1'", field->getNameAsString(), def->getNameAsString());
+      if (fields_in_union) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "pointer argument $0: $1: callback fields in unions are not "
+            "supported",
+            param_name, field_label));
+      }
+      if (field_in_array) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "$0: callback fields inside an array are not supported",
+            field_label));
+      }
+      const clang::FunctionProtoType* proto =
+          ast::GetFunctionProtoType(field->getType());
+      if (proto == nullptr) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "callback $0 does not have a prototype", field_label));
+      }
+      ABSL_RETURN_IF_ERROR(CheckCallbackSignatureIsCallable(
+          field_label, field->getASTContext(), *proto));
+      auto typedef_it =
+          conv_ctx.callback_typedefs.find(*member_ann->callback_typedef);
+      if (typedef_it == conv_ctx.callback_typedefs.end()) {
+        return absl::InvalidArgumentError(
+            absl::Substitute("callback $0 names unknown callback typedef $1",
+                             field_label, *member_ann->callback_typedef));
+      }
+      const CallbackTypedef* cb_typedef = &typedef_it->second;
+      std::string canonical_type =
+          clang::QualType(proto, 0).getCanonicalType().getAsString();
+      if (canonical_type != cb_typedef->canonical_type) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "callback $0 has type '$1', which does not match callback typedef "
+            "$2 of type '$3'",
+            field_label, canonical_type, cb_typedef->name,
+            cb_typedef->canonical_type));
+      }
+      if (!cb_typedef->no_reverse_reason.empty()) {
+        return absl::InvalidArgumentError(
+            absl::Substitute("$0 hands back a callback, but $1", field_label,
+                             cb_typedef->no_reverse_reason));
+      }
+      out.push_back(ir::StructCallbackField{
+          .member_name = member_path,
+          .typedef_name = cb_typedef->name,
+      });
+    } else if (!shallow_struct_sync && !is_opaque_member && field_in_array &&
+               base_field_type->isFunctionPointerType()) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "pointer argument $0 has unsupported pointee type: field $1 of "
+          "'$2': $3",
+          param_name, field->getNameAsString(), def->getNameAsString(),
+          DescribeUncopyableType(base_field_type)));
+    }
+    if (const auto* nested_record = base_field_type->getAsRecordDecl();
+        nested_record != nullptr) {
+      ABSL_RETURN_IF_ERROR(CollectStructCallbackFields(
+          param_name, *nested_record, absl::StrCat(member_path, "."),
+          field_in_array, fields_in_union, shallow_struct_sync, conv_ctx, out));
     }
   }
   return absl::OkStatus();
@@ -2384,6 +2658,204 @@ absl::StatusOr<ir::StructSyncParam> BuildStructSyncParam(
   return sync_param;
 }
 
+// Builds the payload for a buffer pointer: a callback return buffer, a
+// `lifetime_malloc` outparam, a multi-level pointer with a pointee contract,
+// or a plain buffer. Moves out of `ann.context_bound`.
+absl::StatusOr<ir::BufferParam> BuildBufferParam(
+    absl::string_view name, clang::QualType type, const ParamSource& source,
+    Annotations& ann, bool is_return_value, bool is_pointee_contract,
+    const ConversionContext& conv_ctx) {
+  if (const auto* cr = std::get_if<CallbackReturnSource>(&source)) {
+    if (std::holds_alternative<NullTerminated>(
+            cr->callback_annotations.size_type) &&
+        !IsIntegerOrEnumType(type->getPointeeType())) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "callback return pointer $0 with null_terminated must point to an "
+          "integer or enum type",
+          name));
+    }
+    // A buffer returned by a callback always flows out of the callback
+    // (`kOut`), and its lifetime is specified by the callback typedef's
+    // `SANDBOX_LIFETIME_OUTER_CALL` annotation (enforced by
+    // `CheckCallbackTypedefReturnAnnotations`).
+    return ir::BufferParam{
+        .direction = PointerDir::kOut,
+        .bounds = ToBufferBounds(cr->callback_annotations.size_type),
+        .lifetime = ToLifetimePolicy(cr->callback_annotations.lifetime),
+    };
+  }
+  if (!is_return_value && !is_pointee_contract &&
+      !ann.pointee_contract.has_value() &&
+      std::holds_alternative<MallocLifetime>(ann.lifetime)) {
+    ABSL_ASSIGN_OR_RETURN(ir::TypeInfo inner_type_info,
+                          QualTypeToTypeInfo(type->getPointeeType()));
+    auto inner_param = std::make_shared<ir::Parameter>(ir::Parameter{
+        .name = std::string(name),
+        .type = std::move(inner_type_info),
+        .payload = ir::BufferParam{
+            .direction = PointerDir::kOut,
+            .bounds = ToBufferBounds(ann.size_type),
+            .lifetime = ir::lifetime::Malloc{},
+        },
+    });
+    return ir::BufferParam{
+        .direction = PointerDir::kOut,
+        .bounds = ir::bounds::Singleton{},
+        .lifetime = ir::lifetime::ScopedCall{},
+        .context_bound = std::move(ann.context_bound),
+        .pointee = std::move(inner_param),
+    };
+  }
+
+  std::shared_ptr<ir::Parameter> pointee = nullptr;
+  if (ann.pointee_contract.has_value()) {
+    ABSL_ASSIGN_OR_RETURN(const PointeeContract* contract,
+                          ResolvePointeeContract(name, type, ann, conv_ctx));
+    ABSL_ASSIGN_OR_RETURN(
+        ir::Parameter pointee_param,
+        ConvertParameterToIR(
+            contract->name, type->getPointeeType(),
+            PointeeContractSource{GetASTContext(source), contract->annotations},
+            conv_ctx));
+    if (!pointee_param.Is<ir::BufferParam>() &&
+        !pointee_param.Is<ir::OpaquePointerParam>()) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "pointer argument $0: unsupported pointee contract target kind "
+          "on typedef $1",
+          name, contract->name));
+    }
+    if (const auto* inner_op = pointee_param.As<ir::OpaquePointerParam>();
+        inner_op != nullptr && inner_op->direction == PointerDir::kHostOpaque &&
+        (ann.ptr_dir == PointerDir::kOut ||
+         ann.ptr_dir == PointerDir::kInOut)) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1: host_opaque_ptr pointee typedef $2 is not supported on "
+          "output or in-out multi-level pointers",
+          is_pointee_contract ? "pointee typedef" : "pointer argument", name,
+          contract->name));
+    }
+    if (auto* inner_buf =
+            std::get_if<ir::BufferParam>(&pointee_param.payload)) {
+      if (std::holds_alternative<ir::lifetime::Malloc>(inner_buf->lifetime) &&
+          ann.ptr_dir != PointerDir::kOut) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "pointer argument $0: outer pointer for lifetime_malloc "
+            "pointee typedef $1 must be SANDBOX_OUT_PTR",
+            name, contract->name));
+      }
+      const bool pointee_is_callee_written =
+          inner_buf->pointee == nullptr &&
+          (inner_buf->context_bound.copy_from_and_bind.has_value() ||
+           (pointee_param.IsOutput() &&
+            !std::holds_alternative<ir::lifetime::ScopedCall>(
+                inner_buf->lifetime)));
+      if (ann.ptr_dir == PointerDir::kOut && !pointee_is_callee_written) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "$0 $1: SANDBOX_OUT_PTR cannot wrap caller-allocated pointee "
+            "typedef $2 because *$1 is read before the call; use "
+            "SANDBOX_IN_PTR or SANDBOX_INOUT_PTR, or annotate $2 with a "
+            "callee-allocated output lifetime",
+            is_pointee_contract ? "pointee typedef" : "pointer argument", name,
+            contract->name));
+      }
+      const bool pointee_is_output_only_callee_written =
+          pointee_is_callee_written &&
+          (inner_buf->context_bound.copy_from_and_bind.has_value() ||
+           inner_buf->direction == PointerDir::kOut);
+      if (ann.ptr_dir != PointerDir::kOut &&
+          pointee_is_output_only_callee_written) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "$0 $1: output-only callee-written pointee typedef $2 requires "
+            "SANDBOX_OUT_PTR on the wrapping pointer",
+            is_pointee_contract ? "pointee typedef" : "pointer argument", name,
+            contract->name));
+      }
+      if (inner_buf->context_bound.copy_from_and_bind.has_value()) {
+        if (is_pointee_contract ||
+            !std::holds_alternative<std::monostate>(ann.size_type) ||
+            inner_buf->pointee != nullptr) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "pointer argument $0: copy_from_and_bind_out_ptr on pointee "
+              "typedef $1 is only supported on a singleton 2-level pointer",
+              name, contract->name));
+        }
+        // `SANDBOX_COPY_FROM_AND_BIND_OUT_PTR` generates `binding_<__LINE__>`
+        // once at the pointee `typedef` declaration site. Prefix the slot key
+        // with `<func>_<param>_` at each parameter use site so parameters or
+        // functions sharing that `typedef` on the same context handle do not
+        // overwrite and free each other's host buffer.
+        std::string func_prefix;
+        if (const auto* fp = std::get_if<FunctionParamSource>(&source);
+            fp != nullptr && fp->decl != nullptr) {
+          if (const auto* fn = llvm::dyn_cast<clang::FunctionDecl>(
+                  fp->decl->getDeclContext())) {
+            func_prefix =
+                clang::ASTNameGenerator(fn->getASTContext()).getName(fn);
+            if (func_prefix.empty()) {
+              func_prefix = fn->getNameAsString();
+            }
+          }
+        }
+        inner_buf->context_bound.copy_from_and_bind->binding_name =
+            func_prefix.empty()
+                ? absl::StrCat(
+                      name, "_",
+                      inner_buf->context_bound.copy_from_and_bind->binding_name)
+                : absl::StrCat(func_prefix, "_", name, "_",
+                               inner_buf->context_bound.copy_from_and_bind
+                                   ->binding_name);
+      }
+      if (inner_buf->pointee != nullptr) {
+        if (is_pointee_contract) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "pointee typedef $0: multi-level pointers deeper than 3 "
+              "levels are not supported",
+              name));
+        }
+        const auto* leaf_buf = inner_buf->pointee->As<ir::BufferParam>();
+        const bool leaf_is_callee_written =
+            inner_buf->pointee->Is<ir::OpaquePointerParam>() ||
+            (leaf_buf != nullptr &&
+             (leaf_buf->context_bound.copy_from_and_bind.has_value() ||
+              !std::holds_alternative<ir::lifetime::ScopedCall>(
+                  leaf_buf->lifetime)));
+        if (!std::holds_alternative<std::monostate>(ann.size_type) &&
+            pointee_param.IsOutput() && leaf_is_callee_written) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "pointer argument $0: 3-level output pointers with "
+              "callee-written leaf pointers require a singleton outer pointer",
+              name));
+        }
+      }
+    }
+    pointee = std::make_shared<ir::Parameter>(std::move(pointee_param));
+  }
+
+  // Look through array types, so that a pointer to an array of structs
+  // (`T (*)[N]`) also records the `SANDBOX_OPAQUE_PTR` fields of `T`.
+  const clang::RecordDecl* pointee_record =
+      type->isPointerType() ? type->getPointeeType()
+                                  ->getBaseElementTypeUnsafe()
+                                  ->getAsRecordDecl()
+                            : nullptr;
+  // `ann.ptr_dir` is absent for function return values, which the
+  // direction validation exempts, and for pointer-to-pointer arguments,
+  // which it does not classify as buffers. Buffer pointers on regular and
+  // callback parameters always carry one.
+  return ir::BufferParam{
+      .direction = ann.ptr_dir.value_or(is_return_value ? PointerDir::kOut
+                                                        : PointerDir::kIn),
+      .bounds = ToBufferBounds(ann.size_type),
+      .lifetime = ToLifetimePolicy(ann.lifetime),
+      .context_bound = std::move(ann.context_bound),
+      .uninitialized = ann.uninitialized,
+      .has_sandbox_opaque_fields =
+          pointee_record != nullptr &&
+          HasSandboxOpaqueField(*pointee_record, conv_ctx),
+      .pointee = std::move(pointee),
+  };
+}
+
 absl::StatusOr<ir::Parameter> ConvertParameterToIR(
     absl::string_view name, clang::QualType type, const ParamSource& source,
     const ConversionContext& conv_ctx) {
@@ -2454,161 +2926,9 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
 
   // Populate callback parameter metadata if applicable
   if (ir_param.type.kind == ir::TypeKind::kCallback) {
-    ir::CallbackParam cb;
-    const clang::ASTContext* ast_ctx = GetASTContext(source);
-    // Check ABI compatibility before resolving annotations or typedefs.
-    // Callbacks without a function prototype (`FunctionNoProtoType`) are
-    // rejected below by `ExtractCallbackParams`.
-    if (ast_ctx != nullptr) {
-      if (const clang::FunctionProtoType* proto =
-              ast::GetFunctionProtoType(type);
-          proto != nullptr) {
-        ABSL_RETURN_IF_ERROR(
-            CheckCallbackSignatureIsCallable(name, *ast_ctx, *proto));
-      }
-    }
-
-    const clang::ParmVarDecl* param = std::visit(
-        absl::Overload{
-            [](const FunctionParamSource& s) { return s.decl; },
-            [](const CallbackParamSource& s) { return s.decl; },
-            [](const FunctionReturnSource&) -> const clang::ParmVarDecl* {
-              return nullptr;
-            },
-            [](const CallbackReturnSource&) -> const clang::ParmVarDecl* {
-              return nullptr;
-            },
-            [](const PointeeContractSource&) -> const clang::ParmVarDecl* {
-              return nullptr;
-            },
-        },
-        source);
-    if (param != nullptr) {
-      // Resolve any referenced callback `typedef` first so all callback-return
-      // and callback-parameter annotations below come from a single source.
-      const CallbackTypedef* cb_typedef =
-          LookupCallbackTypedef(param->getType(), conv_ctx);
-      if (cb_typedef == nullptr) {
-        if (const clang::TypedefNameDecl* td =
-                FindCallbackTypedef(param->getType());
-            td != nullptr && !HasSandboxAnnotations(*td)) {
-          ABSL_RETURN_IF_ERROR(ParseCallbackTypedef(*td).status());
-        }
-      } else if (cb_typedef->no_reverse_reason.empty()) {
-        cb.typedef_name = cb_typedef->name;
-      }
-      // Only a callback `typedef` can specify annotations for a callback's
-      // return value; `CheckParsedAnnotations` rejects pointer-returning
-      // callbacks that do not reference a typedef.
-      const Annotations kNoReturnAnnotations;
-      const Annotations& return_ann = cb_typedef != nullptr
-                                          ? cb_typedef->return_annotations
-                                          : kNoReturnAnnotations;
-      cb.uninitialized = return_ann.uninitialized;
-      cb.idempotent = cb_typedef != nullptr ? cb_typedef->idempotent
-                                            : ann.callback_idempotent;
-
-      std::vector<std::string> cb_names;
-      std::vector<const clang::ParmVarDecl*> cb_decls;
-      ABSL_RETURN_IF_ERROR(ExtractCallbackParams(*param, cb_names, cb_decls));
-      if (cb_typedef != nullptr) {
-        for (size_t i = 0; i < cb_names.size(); ++i) {
-          cb_names[i] = cb_typedef->params[i].name;
-        }
-      }
-      ABSL_ASSIGN_OR_RETURN(
-          const std::vector<Annotations> cb_annotations,
-          ResolveCallbackParamAnnotations(name, cb_names, cb_decls, cb_typedef,
-                                          conv_ctx));
-      cb.callback_parameters.reserve(cb_decls.size());
-      for (size_t i = 0; i < cb_decls.size(); ++i) {
-        ABSL_ASSIGN_OR_RETURN(
-            ir::Parameter cb_param,
-            ConvertParameterToIR(
-                cb_names[i], cb_decls[i]->getType(),
-                CallbackParamSource{cb_decls[i], cb_annotations[i]}, conv_ctx));
-        cb.callback_parameters.push_back(std::move(cb_param));
-      }
-      clang::QualType cb_return_qual_type;
-      std::string template_name;
-      if (const auto* functor_type = ast::GetFunctorUnderlyingFunctionType(
-              param->getType(), template_name)) {
-        cb.functor_template_name = template_name;
-        cb_return_qual_type = functor_type->getReturnType();
-      } else if (param->getType()->isFunctionPointerType()) {
-        const auto* function_type = param->getType()
-                                        ->getPointeeType()
-                                        ->getAs<clang::FunctionProtoType>();
-        if (function_type == nullptr) {
-          // Unreachable in practice: `ExtractCallbackParams` above already
-          // requires a `FunctionProtoTypeLoc`. Kept so that a prototype-less
-          // callback can never silently lose its return value.
-          return absl::InvalidArgumentError(
-              absl::Substitute("callback $0 does not have a prototype", name));
-        }
-        cb_return_qual_type = function_type->getReturnType();
-      }
-      if (!cb_return_qual_type.isNull() && !cb_return_qual_type->isVoidType()) {
-        ABSL_ASSIGN_OR_RETURN(
-            ir::Parameter cb_ret_param,
-            ConvertParameterToIR("return_val", cb_return_qual_type,
-                                 CallbackReturnSource{return_ann}, conv_ctx));
-        cb.return_value =
-            std::make_shared<ir::Parameter>(std::move(cb_ret_param));
-      }
-    } else {
-      // No `ParmVarDecl`, so this callback is being handed back rather than
-      // passed in. There is nothing here to read the callback's own parameter
-      // names and annotations from, which is exactly the gap a callback typedef
-      // fills, and the invoker built from that typedef is what would make
-      // the call. So a callback typedef is required, and is also the only thing
-      // worth recording.
-      std::string template_name;
-      if (ast::GetFunctorUnderlyingFunctionType(type, template_name) !=
-          nullptr) {
-        // A functor is an object with captured state that only means anything
-        // in the address space that built it, so there is nothing a thunk
-        // could stand in for.
-        return absl::InvalidArgumentError(absl::Substitute(
-            "$0 hands back C++ functor '$1', which is not supported. Only a "
-            "plain function pointer can be replaced by a host thunk",
-            name, template_name));
-      }
-      if (std::holds_alternative<CallbackReturnSource>(source)) {
-        // A callback typedef describes one callback, not a callback that
-        // itself hands back another callback.
-        return absl::InvalidArgumentError(absl::Substitute(
-            "$0: a callback that hands back another callback is not supported",
-            name));
-      }
-      const clang::TypedefNameDecl* td = FindCallbackTypedef(type);
-      if (td == nullptr) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "$0 hands back a callback, so its return type must be a callback "
-            "typedef: a return has no parameter declarations to read the "
-            "callback's annotations from",
-            name));
-      }
-      const CallbackTypedef* cb_typedef = LookupCallbackTypedef(type, conv_ctx);
-      if (cb_typedef == nullptr) {
-        if (!HasSandboxAnnotations(*td)) {
-          ABSL_RETURN_IF_ERROR(ParseCallbackTypedef(*td).status());
-        }
-        return absl::InvalidArgumentError(
-            absl::Substitute("$0 references unknown callback typedef $1", name,
-                             td->getNameAsString()));
-      }
-      if (!cb_typedef->no_reverse_reason.empty()) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("$0 hands back a callback, but $1", name,
-                             cb_typedef->no_reverse_reason));
-      }
-      ir_param.payload = ir::SandboxeeCallbackParam{
-          .typedef_name = cb_typedef->name,
-      };
-      return ir_param;
-    }
-    ir_param.payload = std::move(cb);
+    ABSL_ASSIGN_OR_RETURN(
+        ir_param.payload,
+        ConvertCallbackToIR(name, type, source, ann, conv_ctx));
     return ir_param;
   }
 
@@ -2616,49 +2936,9 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
   // is recovered from the canonical name normalized by QualTypeToTypeInfo.
   if (ir_param.type.kind == ir::TypeKind::kString ||
       (ir_param.type.is_pointer() && ir_param.type.is_pointee_string())) {
-    ir::CppStringParam cpp_str;
-    cpp_str.form = ir_param.type.is_pointer()
-                       ? ir::CppStringParam::Form::kPointer
-                       : CppStringForm(ir_param.type.canonical_name);
-    // For `const std::string*` it is the pointee that is const, not the
-    // pointer itself, and only the pointee's const-ness says whether the
-    // string may be written back after the call.
-    cpp_str.is_const = ir_param.type.is_pointer()
-                           ? ir_param.type.pointee->is_const
-                           : ir_param.type.is_const;
-    // Only a form the callee can write through defaults to kInOut. In practice
-    // a string pointer always arrives with an explicit direction already: a
-    // regular parameter without one is rejected above, a callback parameter
-    // has one defaulted from its pointee, and a pointer return is rejected
-    // just below. The kPointer term therefore never decides anything today; it
-    // is kept so the fallback stays correct, rather than silently read-only,
-    // if that validation is ever relaxed.
-    PointerDir default_dir =
-        (!cpp_str.is_const &&
-         (cpp_str.form == ir::CppStringParam::Form::kPointer ||
-          cpp_str.form == ir::CppStringParam::Form::kReference))
-            ? PointerDir::kInOut
-            : PointerDir::kIn;
-    cpp_str.direction = ann.ptr_dir.value_or(default_dir);
-    // A const string cannot be written back, so an out direction on one is a
-    // contradiction. Honoring it would emit glue that copies out through a
-    // pointer-to-const.
-    if (cpp_str.is_const && cpp_str.direction != PointerDir::kIn) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "argument $0: a const C++ string cannot be an output parameter",
-          name));
-    }
-    // A C++ string return is marshalled back through a LenVal buffer and
-    // materialized as a fresh std::string on the host. Only a by-value return
-    // can own that string: a reference, std::string_view or pointer return
-    // would have to refer to a temporary that dies with the wrapper.
-    if (is_return_value && cpp_str.form != ir::CppStringParam::Form::kValue) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "return value $0 returns a C++ string indirectly. Only returning "
-          "std::string by value is supported.",
-          name));
-    }
-    ir_param.payload = cpp_str;
+    ABSL_ASSIGN_OR_RETURN(
+        ir_param.payload,
+        ConvertCppStringToIR(name, ir_param.type, ann, is_return_value));
     return ir_param;
   }
 
@@ -2679,126 +2959,12 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
   if (type->isPointerType() && !is_callback_param) {
     if (const auto* top_record = type->getPointeeType()->getAsRecordDecl();
         top_record != nullptr) {
-      auto collect_callbacks = [&](auto& self,
-                                   const clang::RecordDecl& record_decl,
-                                   absl::string_view prefix, bool in_array,
-                                   bool in_union) -> absl::Status {
-        const clang::RecordDecl* def = record_decl.getDefinition();
-        if (def == nullptr) {
-          return absl::OkStatus();
-        }
-        const RecordAnnotations* rec_ann = conv_ctx.FindRecord(*def);
-        std::string bad_union_field;
-        if (def->isUnion() &&
-            HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "pointer argument $0 has unsupported pointee type: union '$1' "
-              "field $2 cannot carry synchronized buffer, malloc, or callback "
-              "annotations",
-              name, def->getNameAsString(), bad_union_field));
-        }
-        const bool fields_in_union = in_union || def->isUnion();
-        for (const clang::FieldDecl* field : def->fields()) {
-          const bool field_in_array =
-              in_array || field->getType()->isArrayType();
-          clang::QualType base_field_type =
-              field->getASTContext().getBaseElementType(field->getType());
-          if (field->isAnonymousStructOrUnion() || field->getName().empty()) {
-            if (const auto* anon_rec = base_field_type->getAsRecordDecl()) {
-              ABSL_RETURN_IF_ERROR(self(self, *anon_rec, prefix, field_in_array,
-                                        fields_in_union));
-            }
-            continue;
-          }
-          std::string member_path =
-              absl::StrCat(prefix, field->getNameAsString());
-          bool is_opaque_member = false;
-          bool has_callback_typedef = false;
-          if (rec_ann != nullptr) {
-            for (const auto& member_ann : rec_ann->member_annotations) {
-              if (member_ann.name == field->getName()) {
-                is_opaque_member =
-                    (member_ann.ptr_dir == PointerDir::kSandboxOpaque);
-                if (member_ann.callback_typedef.has_value()) {
-                  has_callback_typedef = true;
-                  std::string field_label = absl::Substitute(
-                      "field $0 of '$1'", field->getNameAsString(),
-                      def->getNameAsString());
-                  if (fields_in_union) {
-                    return absl::InvalidArgumentError(absl::Substitute(
-                        "pointer argument $0: $1: callback fields in unions "
-                        "are not supported",
-                        name, field_label));
-                  }
-                  if (field_in_array) {
-                    return absl::InvalidArgumentError(absl::Substitute(
-                        "$0: callback fields inside an array are not supported",
-                        field_label));
-                  }
-                  const clang::FunctionProtoType* proto =
-                      ast::GetFunctionProtoType(field->getType());
-                  if (proto == nullptr) {
-                    return absl::InvalidArgumentError(absl::Substitute(
-                        "callback $0 does not have a prototype", field_label));
-                  }
-                  ABSL_RETURN_IF_ERROR(CheckCallbackSignatureIsCallable(
-                      field_label, field->getASTContext(), *proto));
-                  auto typedef_it = conv_ctx.callback_typedefs.find(
-                      *member_ann.callback_typedef);
-                  if (typedef_it == conv_ctx.callback_typedefs.end()) {
-                    return absl::InvalidArgumentError(absl::Substitute(
-                        "callback $0 names unknown callback typedef $1",
-                        field_label, *member_ann.callback_typedef));
-                  }
-                  const CallbackTypedef* cb_typedef = &typedef_it->second;
-                  std::string canonical_type = clang::QualType(proto, 0)
-                                                   .getCanonicalType()
-                                                   .getAsString();
-                  if (canonical_type != cb_typedef->canonical_type) {
-                    return absl::InvalidArgumentError(absl::Substitute(
-                        "callback $0 has type '$1', which does not match "
-                        "callback typedef $2 of type '$3'",
-                        field_label, canonical_type, cb_typedef->name,
-                        cb_typedef->canonical_type));
-                  }
-                  if (!cb_typedef->no_reverse_reason.empty()) {
-                    return absl::InvalidArgumentError(absl::Substitute(
-                        "$0 hands back a callback, but $1", field_label,
-                        cb_typedef->no_reverse_reason));
-                  }
-                  struct_callbacks.push_back(ir::StructCallbackField{
-                      .member_name = member_path,
-                      .typedef_name = cb_typedef->name,
-                  });
-                }
-                break;
-              }
-            }
-          }
-          if (!ann.shallow_struct_sync && !is_opaque_member &&
-              !has_callback_typedef && field_in_array &&
-              base_field_type->isFunctionPointerType()) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "pointer argument $0 has unsupported pointee type: field $1 of "
-                "'$2': $3",
-                name, field->getNameAsString(), def->getNameAsString(),
-                DescribeUncopyableType(base_field_type)));
-          }
-          if (const auto* nested_record = base_field_type->getAsRecordDecl();
-              nested_record != nullptr) {
-            ABSL_RETURN_IF_ERROR(self(self, *nested_record,
-                                      absl::StrCat(member_path, "."),
-                                      field_in_array, fields_in_union));
-          }
-        }
-        return absl::OkStatus();
-      };
-      ABSL_RETURN_IF_ERROR(collect_callbacks(collect_callbacks, *top_record, "",
-                                             /*in_array=*/false,
-                                             /*in_union=*/false));
+      ABSL_RETURN_IF_ERROR(CollectStructCallbackFields(
+          name, *top_record, /*prefix=*/"", /*in_array=*/false,
+          /*in_union=*/false, ann.shallow_struct_sync, conv_ctx,
+          struct_callbacks));
     }
   }
-
   if (is_return_value && !struct_callbacks.empty()) {
     return absl::InvalidArgumentError(absl::Substitute(
         "return pointer $0: structs with callback fields cannot be returned by "
@@ -2817,198 +2983,10 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
   // General buffer pointers. Null-terminated C-strings are buffers whose
   // bounds are `bounds::NullTerminated`.
   if (ir_param.type.is_pointer()) {
-    if (const auto* cr = std::get_if<CallbackReturnSource>(&source)) {
-      if (std::holds_alternative<NullTerminated>(
-              cr->callback_annotations.size_type) &&
-          !IsIntegerOrEnumType(type->getPointeeType())) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "callback return pointer $0 with null_terminated must point to an "
-            "integer or enum type",
-            name));
-      }
-      // A buffer returned by a callback always flows out of the callback
-      // (`kOut`), and its lifetime is specified by the callback typedef's
-      // `SANDBOX_LIFETIME_OUTER_CALL` annotation (enforced by
-      // `CheckCallbackTypedefReturnAnnotations`).
-      ir_param.payload = ir::BufferParam{
-          .direction = PointerDir::kOut,
-          .bounds = ToBufferBounds(cr->callback_annotations.size_type),
-          .lifetime = ToLifetimePolicy(cr->callback_annotations.lifetime),
-      };
-    } else if (!is_return_value && !is_pointee_contract &&
-               !ann.pointee_contract.has_value() &&
-               std::holds_alternative<MallocLifetime>(ann.lifetime)) {
-      ABSL_ASSIGN_OR_RETURN(ir::TypeInfo inner_type_info,
-                            QualTypeToTypeInfo(type->getPointeeType()));
-      auto inner_param = std::make_shared<ir::Parameter>(ir::Parameter{
-          .name = std::string(name),
-          .type = std::move(inner_type_info),
-          .payload = ir::BufferParam{
-              .direction = PointerDir::kOut,
-              .bounds = ToBufferBounds(ann.size_type),
-              .lifetime = ir::lifetime::Malloc{},
-          },
-      });
-      ir_param.payload = ir::BufferParam{
-          .direction = PointerDir::kOut,
-          .bounds = ir::bounds::Singleton{},
-          .lifetime = ir::lifetime::ScopedCall{},
-          .context_bound = std::move(ann.context_bound),
-          .pointee = std::move(inner_param),
-      };
-    } else {
-      std::shared_ptr<ir::Parameter> pointee = nullptr;
-      if (ann.pointee_contract.has_value()) {
-        ABSL_ASSIGN_OR_RETURN(
-            const PointeeContract* contract,
-            ResolvePointeeContract(name, type, ann, conv_ctx));
-        ABSL_ASSIGN_OR_RETURN(
-            ir::Parameter pointee_param,
-            ConvertParameterToIR(contract->name, type->getPointeeType(),
-                                 PointeeContractSource{GetASTContext(source),
-                                                       contract->annotations},
-                                 conv_ctx));
-        if (!pointee_param.Is<ir::BufferParam>() &&
-            !pointee_param.Is<ir::OpaquePointerParam>()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "pointer argument $0: unsupported pointee contract target kind "
-              "on typedef $1",
-              name, contract->name));
-        }
-        if (const auto* inner_op = pointee_param.As<ir::OpaquePointerParam>();
-            inner_op != nullptr &&
-            inner_op->direction == PointerDir::kHostOpaque &&
-            (ann.ptr_dir == PointerDir::kOut ||
-             ann.ptr_dir == PointerDir::kInOut)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "$0 $1: host_opaque_ptr pointee typedef $2 is not supported on "
-              "output or in-out multi-level pointers",
-              is_pointee_contract ? "pointee typedef" : "pointer argument",
-              name, contract->name));
-        }
-        if (auto* inner_buf =
-                std::get_if<ir::BufferParam>(&pointee_param.payload)) {
-          if (std::holds_alternative<ir::lifetime::Malloc>(
-                  inner_buf->lifetime) &&
-              ann.ptr_dir != PointerDir::kOut) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "pointer argument $0: outer pointer for lifetime_malloc "
-                "pointee typedef $1 must be SANDBOX_OUT_PTR",
-                name, contract->name));
-          }
-          const bool pointee_is_callee_written =
-              inner_buf->pointee == nullptr &&
-              (inner_buf->context_bound.copy_from_and_bind.has_value() ||
-               (pointee_param.IsOutput() &&
-                !std::holds_alternative<ir::lifetime::ScopedCall>(
-                    inner_buf->lifetime)));
-          if (ann.ptr_dir == PointerDir::kOut && !pointee_is_callee_written) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "$0 $1: SANDBOX_OUT_PTR cannot wrap caller-allocated pointee "
-                "typedef $2 because *$1 is read before the call; use "
-                "SANDBOX_IN_PTR or SANDBOX_INOUT_PTR, or annotate $2 with a "
-                "callee-allocated output lifetime",
-                is_pointee_contract ? "pointee typedef" : "pointer argument",
-                name, contract->name));
-          }
-          const bool pointee_is_output_only_callee_written =
-              pointee_is_callee_written &&
-              (inner_buf->context_bound.copy_from_and_bind.has_value() ||
-               inner_buf->direction == PointerDir::kOut);
-          if (ann.ptr_dir != PointerDir::kOut &&
-              pointee_is_output_only_callee_written) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "$0 $1: output-only callee-written pointee typedef $2 requires "
-                "SANDBOX_OUT_PTR on the wrapping pointer",
-                is_pointee_contract ? "pointee typedef" : "pointer argument",
-                name, contract->name));
-          }
-          if (inner_buf->context_bound.copy_from_and_bind.has_value()) {
-            if (is_pointee_contract ||
-                !std::holds_alternative<std::monostate>(ann.size_type) ||
-                inner_buf->pointee != nullptr) {
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: copy_from_and_bind_out_ptr on pointee "
-                  "typedef $1 is only supported on a singleton 2-level pointer",
-                  name, contract->name));
-            }
-            // `SANDBOX_COPY_FROM_AND_BIND_OUT_PTR` generates
-            // `binding_<__LINE__>` once at the pointee `typedef` declaration
-            // site. Prefix the slot key with `<func>_<param>_` at each
-            // parameter use site so parameters or functions sharing that
-            // `typedef` on the same context handle do not overwrite and free
-            // each other's host buffer.
-            std::string func_prefix;
-            if (const auto* fp = std::get_if<FunctionParamSource>(&source);
-                fp != nullptr && fp->decl != nullptr) {
-              if (const auto* fn = llvm::dyn_cast<clang::FunctionDecl>(
-                      fp->decl->getDeclContext())) {
-                func_prefix =
-                    clang::ASTNameGenerator(fn->getASTContext()).getName(fn);
-                if (func_prefix.empty()) {
-                  func_prefix = fn->getNameAsString();
-                }
-              }
-            }
-            inner_buf->context_bound.copy_from_and_bind->binding_name =
-                func_prefix.empty()
-                    ? absl::StrCat(name, "_",
-                                   inner_buf->context_bound.copy_from_and_bind
-                                       ->binding_name)
-                    : absl::StrCat(func_prefix, "_", name, "_",
-                                   inner_buf->context_bound.copy_from_and_bind
-                                       ->binding_name);
-          }
-          if (inner_buf->pointee != nullptr) {
-            if (is_pointee_contract) {
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointee typedef $0: multi-level pointers deeper than 3 "
-                  "levels are not supported",
-                  name));
-            }
-            const auto* leaf_buf = inner_buf->pointee->As<ir::BufferParam>();
-            const bool leaf_is_callee_written =
-                inner_buf->pointee->Is<ir::OpaquePointerParam>() ||
-                (leaf_buf != nullptr &&
-                 (leaf_buf->context_bound.copy_from_and_bind.has_value() ||
-                  !std::holds_alternative<ir::lifetime::ScopedCall>(
-                      leaf_buf->lifetime)));
-            if (!std::holds_alternative<std::monostate>(ann.size_type) &&
-                pointee_param.IsOutput() && leaf_is_callee_written) {
-              return absl::InvalidArgumentError(absl::Substitute(
-                  "pointer argument $0: 3-level output pointers with "
-                  "callee-written leaf pointers require a singleton outer "
-                  "pointer",
-                  name));
-            }
-          }
-        }
-        pointee = std::make_shared<ir::Parameter>(std::move(pointee_param));
-      }
-      // `ann.ptr_dir` is absent for function return values, which the
-      // direction validation above exempts, and for pointer-to-pointer
-      // arguments, which it does not classify as buffers. Buffer pointers on
-      // regular and callback parameters always carry one.
-      // Look through array types, so that a pointer to an array of structs
-      // (`T (*)[N]`) also records the `SANDBOX_OPAQUE_PTR` fields of `T`.
-      const clang::RecordDecl* pointee_record =
-          type->isPointerType() ? type->getPointeeType()
-                                      ->getBaseElementTypeUnsafe()
-                                      ->getAsRecordDecl()
-                                : nullptr;
-      ir_param.payload = ir::BufferParam{
-          .direction = ann.ptr_dir.value_or(is_return_value ? PointerDir::kOut
-                                                            : PointerDir::kIn),
-          .bounds = ToBufferBounds(ann.size_type),
-          .lifetime = ToLifetimePolicy(ann.lifetime),
-          .context_bound = std::move(ann.context_bound),
-          .uninitialized = ann.uninitialized,
-          .has_sandbox_opaque_fields =
-              pointee_record != nullptr &&
-              HasSandboxOpaqueField(*pointee_record, conv_ctx),
-          .pointee = std::move(pointee),
-      };
-    }
+    ABSL_ASSIGN_OR_RETURN(
+        ir_param.payload,
+        BuildBufferParam(name, type, source, ann, is_return_value,
+                         is_pointee_contract, conv_ctx));
     return ir_param;
   }
 
@@ -3065,15 +3043,6 @@ bool IsAnnotatedCallbackTypedef(const clang::TypedefNameDecl& cb_td,
   return false;
 }
 
-int ReturnCallbackTypedefRank(clang::QualType type,
-                              const ConversionContext& conv_ctx) {
-  const clang::TypedefNameDecl* cb_td = FindCallbackTypedef(type);
-  if (cb_td == nullptr) {
-    return 0;
-  }
-  return IsAnnotatedCallbackTypedef(*cb_td, conv_ctx) ? 2 : 1;
-}
-
 // Ranks how much sandbox-specific type or annotation metadata `param` carries
 // so `ConvertFunctionToIR` upgrades to the most informative redeclaration
 // without letting unannotated C header typedefs shadow annotated ones:
@@ -3121,6 +3090,42 @@ int ParamRedeclRank(const clang::ParmVarDecl* param,
   return 0;
 }
 
+// Ranks how much sandbox-specific metadata a return type carries, like
+// `ParamRedeclRank` for parameters: 2 for an annotated callback or pointee
+// typedef, 1 for an unannotated callback typedef, and 0 otherwise.
+int ReturnTypeRedeclRank(clang::QualType type,
+                         const ConversionContext& conv_ctx) {
+  if (const clang::TypedefNameDecl* cb_td = FindCallbackTypedef(type);
+      cb_td != nullptr) {
+    return IsAnnotatedCallbackTypedef(*cb_td, conv_ctx) ? 2 : 1;
+  }
+  return 0;
+}
+
+// Selects the most informative return `QualType` across all redeclarations of
+// `func_decl`, consulting `conv_ctx` so callback or pointee typedefs annotated
+// inside `sandbox_annotation_N()` shadow functions outrank unannotated C-header
+// typedefs.
+clang::QualType SelectReturnTypeWithConvCtx(
+    const clang::FunctionDecl& func_decl, const ConversionContext& conv_ctx) {
+  clang::QualType best = func_decl.getReturnType();
+  int best_rank = ReturnTypeRedeclRank(best, conv_ctx);
+  if (best_rank < 2) {
+    for (const clang::FunctionDecl* redecl : func_decl.redecls()) {
+      clang::QualType cand = redecl->getReturnType();
+      const int cand_rank = ReturnTypeRedeclRank(cand, conv_ctx);
+      if (cand_rank > best_rank) {
+        best = cand;
+        best_rank = cand_rank;
+        if (best_rank == 2) {
+          break;
+        }
+      }
+    }
+  }
+  return best;
+}
+
 }  // namespace
 
 absl::StatusOr<sapi::ir::Function> ConvertFunctionToIR(
@@ -3138,21 +3143,7 @@ absl::StatusOr<sapi::ir::Function> ConvertFunctionToIR(
       ParseAnnotations(func_decl->getNameAsString(), func_decl));
   ir_func.context_bound = std::move(func_decl_annotations.context_bound);
 
-  clang::QualType ret_type = func_decl->getReturnType();
-  int best_ret_rank = ReturnCallbackTypedefRank(ret_type, conv_ctx);
-  if (best_ret_rank < 2) {
-    for (const clang::FunctionDecl* redecl : func_decl->redecls()) {
-      const int cand_rank =
-          ReturnCallbackTypedefRank(redecl->getReturnType(), conv_ctx);
-      if (cand_rank > best_ret_rank) {
-        ret_type = redecl->getReturnType();
-        best_ret_rank = cand_rank;
-        if (best_ret_rank == 2) {
-          break;
-        }
-      }
-    }
-  }
+  clang::QualType ret_type = SelectReturnTypeWithConvCtx(*func_decl, conv_ctx);
   auto has_direct_sandbox_attrs = [](const clang::Decl* d) {
     auto anns = GetSandboxAnnotations(d);
     return !anns.ok() || !anns->empty();
@@ -3203,28 +3194,28 @@ absl::StatusOr<sapi::ir::Function> ConvertFunctionToIR(
         }
       }
     }
-    std::string name = param->getNameAsString();
-    if (name.empty()) {
+    std::string param_name = param->getNameAsString();
+    if (param_name.empty()) {
       for (const clang::FunctionDecl* redecl : func_decl->redecls()) {
         if (i < redecl->getNumParams() &&
             !redecl->getParamDecl(i)->getNameAsString().empty()) {
-          name = redecl->getParamDecl(i)->getNameAsString();
+          param_name = redecl->getParamDecl(i)->getNameAsString();
           break;
         }
       }
     }
-    if (name.empty()) {
-      name = absl::StrFormat("sapi_arg%zu", i);
+    if (param_name.empty()) {
+      param_name = absl::StrFormat("sapi_arg%zu", i);
     }
     absl::StatusOr<ir::Parameter> ir_param = ConvertParameterToIR(
-        name, param->getType(), FunctionParamSource{param}, conv_ctx);
+        param_name, param->getType(), FunctionParamSource{param}, conv_ctx);
     if (ir_param.ok()) {
       ir_func.parameters.push_back(std::move(*ir_param));
     } else if (has_host_thunk) {
       if (has_direct_sandbox_attrs(param)) {
         LOG(WARNING) << "Ignoring parameter annotation error on host-thunked "
                         "function "
-                     << ir_func.name << " parameter " << name << ": "
+                     << ir_func.name << " parameter " << param_name << ": "
                      << ir_param.status();
       }
       ir::TypeInfo ti =
@@ -3235,7 +3226,7 @@ absl::StatusOr<sapi::ir::Function> ConvertFunctionToIR(
                       param->getType().getCanonicalType().getAsString(),
               });
       ir_func.parameters.push_back(ir::Parameter{
-          .name = std::move(name),
+          .name = std::move(param_name),
           .type = std::move(ti),
           .payload = ir::VoidParam{},
       });
