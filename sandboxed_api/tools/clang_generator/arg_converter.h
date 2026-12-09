@@ -17,12 +17,11 @@
 
 #include <optional>
 #include <string>
+#include <utility>
 
 #include "absl/container/flat_hash_map.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/string_view.h"
 #include "clang/AST/Decl.h"
-#include "clang/AST/Type.h"
 #include "sandboxed_api/tools/clang_generator/annotations.h"
 #include "sandboxed_api/tools/clang_generator/ir.h"
 
@@ -37,6 +36,16 @@ struct ConversionContext {
   const absl::flat_hash_map<std::string, CallbackTypedef>& callback_typedefs;
   // Pointee contracts parsed from pointer `typedef` declarations so far.
   const absl::flat_hash_map<std::string, PointeeContract>& pointee_contracts;
+
+  // Looks up `SANDBOX_ANNOTATE_STRUCT` metadata strictly by the record's fully
+  // qualified name (without falling back to unqualified tag names).
+  const RecordAnnotations* FindRecord(const clang::RecordDecl& decl) const {
+    if (decl.getIdentifier() == nullptr || decl.getName().empty()) {
+      return nullptr;
+    }
+    auto it = record_annotations.find(decl.getQualifiedNameAsString());
+    return it != record_annotations.end() ? &it->second : nullptr;
+  }
 };
 
 // Builds a declarative Function IR from a Clang FunctionDecl and its AST

@@ -97,18 +97,6 @@ bool IsSupportedArithmeticType(clang::QualType type) {
   }
 }
 
-// Looks up `SANDBOX_ANNOTATE_STRUCT` metadata strictly by the named record's
-// fully qualified name (without falling back to unqualified tag names).
-const RecordAnnotations* LookupRecordAnnotations(
-    const clang::RecordDecl& record_decl, const ConversionContext& conv_ctx) {
-  if (record_decl.getIdentifier() == nullptr || record_decl.getName().empty()) {
-    return nullptr;
-  }
-  auto it =
-      conv_ctx.record_annotations.find(record_decl.getQualifiedNameAsString());
-  return it != conv_ctx.record_annotations.end() ? &it->second : nullptr;
-}
-
 bool HasUnsoundUnionMemberAnnotations(const RecordAnnotations* rec_ann,
                                       std::string* bad_field) {
   if (rec_ann == nullptr) {
@@ -146,15 +134,13 @@ bool HasSandboxOpaqueField(const clang::RecordDecl& record,
       }
     }
   }
-  const RecordAnnotations* rec_ann = LookupRecordAnnotations(*def, conv_ctx);
+  const RecordAnnotations* rec_ann = conv_ctx.FindRecord(*def);
   for (const clang::FieldDecl* field : def->fields()) {
-    if (rec_ann != nullptr && !field->getName().empty()) {
-      for (const DataMemberAnnotations& member : rec_ann->member_annotations) {
-        if (member.name == field->getName() &&
-            member.ptr_dir == PointerDir::kSandboxOpaque) {
-          return true;
-        }
-      }
+    const DataMemberAnnotations* member_ann =
+        rec_ann != nullptr ? rec_ann->FindMember(field->getName()) : nullptr;
+    if (member_ann != nullptr &&
+        member_ann->ptr_dir == PointerDir::kSandboxOpaque) {
+      return true;
     }
     const clang::RecordDecl* nested = def->getASTContext()
                                           .getBaseElementType(field->getType())
@@ -342,9 +328,9 @@ bool IsDeeplyTriviallyCopyableType(
 
   // Allow constant arrays including constant array fields (when
   // IsDeeplyTriviallyCopyableType is recursively called on a field type), as
-  // long as the element type is trivially copyable. A trailing array member in
-  // a struct like int arr[1] could still be a considered a flexible array
-  // member under some compiler extensions. However, that could be too
+  // long as the element type is deeply trivially copyable. A trailing array
+  // member in a struct like int arr[1] could still be considered a flexible
+  // array member under some compiler extensions. However, that could be too
   // restrictive to disallow. If more needs to be copied then the developer
   // should add a thunk or customize the copying.
   if (auto* const_array_type = context.getAsConstantArrayType(type)) {
@@ -393,7 +379,7 @@ bool IsDeeplyTriviallyCopyableType(
       }
     }
 
-    const RecordAnnotations* rec_ann = LookupRecordAnnotations(*def, conv_ctx);
+    const RecordAnnotations* rec_ann = conv_ctx.FindRecord(*def);
     std::string bad_union_field;
     if (def->isUnion() &&
         HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
@@ -415,23 +401,16 @@ bool IsDeeplyTriviallyCopyableType(
       // typedef (outside an array, a union, or a callback parameter), we'll
       // treat it as allowed in the struct copy.
       llvm::StringRef field_name = field->getName();
-      bool is_opaque = false;
-      bool has_callback_typedef = false;
-      if (rec_ann != nullptr && !field_name.empty()) {
-        for (const auto& member_ann : rec_ann->member_annotations) {
-          if (member_ann.name == field_name) {
-            is_opaque = (member_ann.ptr_dir == PointerDir::kSandboxOpaque);
-            has_callback_typedef = member_ann.callback_typedef.has_value();
-            break;
-          }
-        }
-      }
+      const DataMemberAnnotations* member_ann =
+          rec_ann != nullptr ? rec_ann->FindMember(field_name) : nullptr;
       // A reference field cannot hold a sandbox address. Thus, the recursive
       // check below rejects it, also when it is marked SANDBOX_OPAQUE_PTR.
-      if (is_opaque && !field->getType()->isReferenceType()) {
+      if (member_ann != nullptr &&
+          member_ann->ptr_dir == PointerDir::kSandboxOpaque &&
+          !field->getType()->isReferenceType()) {
         continue;
       }
-      if (has_callback_typedef) {
+      if (member_ann != nullptr && member_ann->callback_typedef.has_value()) {
         if (fields_in_union) {
           if (reason != nullptr) {
             *reason = absl::Substitute(
@@ -537,14 +516,23 @@ bool IsSupportedOutParamNullTerminatedType(clang::QualType type) {
 bool IsSupportedOutParamContextBoundType(const clang::ASTContext& context,
                                          clang::QualType type,
                                          const ConversionContext& conv_ctx) {
-  if (!type->isPointerType() || !type->getPointeeType()->isPointerType())
+  if (!type->isPointerType() || !type->getPointeeType()->isPointerType()) {
     return false;
-  auto pointee_pointee_type = type->getPointeeType()->getPointeeType();
-  return IsDeeplyTriviallyCopyableType(context, pointee_pointee_type, conv_ctx);
+  }
+  return IsDeeplyTriviallyCopyableType(
+      context, type->getPointeeType()->getPointeeType(), conv_ctx);
 }
 
-bool IsSupportedArgByteSizedByType(clang::QualType type) {
-  return type->isPointerType() && type->getPointeeType()->isVoidType();
+// Returns true if `ptr_type` is `void*` / `const void*` sized explicitly in
+// bytes (`SANDBOX_BYTE_SIZED_BY` or `SANDBOX_BYTE_SIZED_BY_BINDING`).
+bool IsByteSizedVoidPtr(clang::QualType ptr_type,
+                        const ArraySizedByType& size_type) {
+  if (!ptr_type->isPointerType() || !ptr_type->getPointeeType()->isVoidType()) {
+    return false;
+  }
+  return std::holds_alternative<ByteSizedBy>(size_type) ||
+         (std::holds_alternative<SizedByBinding>(size_type) &&
+          !std::get<SizedByBinding>(size_type).is_elem_sized);
 }
 
 bool HasSizedByOutparam(const ArraySizedByType& size_type) {
@@ -558,6 +546,22 @@ bool HasSizedByOutparam(const ArraySizedByType& size_type) {
                         [](const auto&) { return false; },
                     },
                     size_type);
+}
+
+// Sets `ann.pointee_contract` to the pointer `typedef` that `type` points
+// to (e.g. `db_handle_pointee*`) when that `typedef` has a parsed pointee
+// contract and `ann` does not name a contract yet.
+void MaybeAttachPointeeContract(clang::QualType type,
+                                const ConversionContext& conv_ctx,
+                                Annotations& ann) {
+  if (ann.pointee_contract.has_value()) {
+    return;
+  }
+  if (const clang::TypedefNameDecl* pt_td = FindPointeeTypedef(type)) {
+    if (conv_ctx.pointee_contracts.contains(pt_td->getNameAsString())) {
+      ann.pointee_contract = pt_td->getNameAsString();
+    }
+  }
 }
 
 // Looks up the `PointeeContract` referenced by `ann.pointee_contract` and
@@ -590,6 +594,7 @@ absl::StatusOr<const PointeeContract*> ResolvePointeeContract(
   }
   return &contract;
 }
+
 absl::Status CheckCallbackParamAnnotations(const clang::ASTContext& context,
                                            absl::string_view cb_name,
                                            absl::string_view cb_param_name,
@@ -635,10 +640,10 @@ absl::Status CheckCallbackParamAnnotations(const clang::ASTContext& context,
   }
 
   if (cb_param_type->isPointerType()) {
-    std::optional<PointerDir> ptr_dir;
-    if (annotations.ptr_dir) {
-      ptr_dir = annotations.ptr_dir;
-    }
+    // TODO(b/561450349): Harmonize pointer direction defaulting for callback
+    // parameters with regular function parameters (which require explicit
+    // annotations).
+    std::optional<PointerDir> ptr_dir = annotations.ptr_dir;
     if (cb_param_type->getPointeeType().isConstQualified()) {
       // Infer "IN" for const pointers
       if (!ptr_dir) {
@@ -744,23 +749,21 @@ absl::Status CheckCallbackParamAnnotations(const clang::ASTContext& context,
     return std::visit(
         absl::Overload{
             [&](const std::monostate&) {
-              if (!is_copyable_pointee) return error_status;
-              return absl::OkStatus();
+              return is_copyable_pointee ? absl::OkStatus() : error_status;
             },
-            [&](const ElemSizedBy& elem_sized_by) {
-              if (!is_copyable_pointee) return error_status;
-              return absl::OkStatus();
+            [&](const ElemSizedBy&) {
+              return is_copyable_pointee ? absl::OkStatus() : error_status;
             },
-            [&](const ByteSizedBy& byte_sized_by) {
-              if (!is_copyable_pointee &&
-                  !IsSupportedArgByteSizedByType(cb_param_type))
-                return error_status;
-              return absl::OkStatus();
+            [&](const ByteSizedBy&) {
+              return (is_copyable_pointee ||
+                      IsByteSizedVoidPtr(cb_param_type, annotations.size_type))
+                         ? absl::OkStatus()
+                         : error_status;
             },
             [&](const NullTerminated&) {
               // TODO(b/491762076): for now we do not support output
               // null-terminated pointers. For non-callback parameters, we have
-              // a heursitic to support the `**` outparam case, but not the `*`
+              // a heuristic to support the `**` outparam case, but not the `*`
               // case. See IsSupportedOutParamNullTerminatedType.
               if (*ptr_dir != PointerDir::kIn) {
                 return absl::InvalidArgumentError(absl::Substitute(
@@ -770,8 +773,9 @@ absl::Status CheckCallbackParamAnnotations(const clang::ASTContext& context,
               }
               if (!is_copyable_pointee ||
                   (!annotations.pointee_contract.has_value() &&
-                   !IsSupportedNullTerminatedInputType(cb_param_type)))
+                   !IsSupportedNullTerminatedInputType(cb_param_type))) {
                 return error_status;
+              }
               return absl::OkStatus();
             },
             [&](const SizedByBinding&) {
@@ -845,11 +849,11 @@ ir::CppStringParam::Form CppStringForm(absl::string_view canonical_name) {
   return ir::CppStringParam::Form::kValue;
 }
 
-// Translates a Clang QualType to a declarative IR TypeInfo.
-// Note: Handles single-level pointers/references, scalars, records/structs,
-// strings, and callbacks. Multi-level indirections (e.g., T**) are categorized
-// as TypeKind::kPointer with a pointer pointee type, which requires custom
-// thunks or serialization rather than flat buffer marshalling.
+// Translates a Clang QualType to a declarative IR TypeInfo, recursively
+// populating `pointee` for single- and multi-level pointers (`T*`, `T**`).
+// Note: Handles pointers and references, scalars, records/structs, strings,
+// and callbacks. Multi-level indirections (e.g., T**) are categorized as
+// TypeKind::kPointer with a pointer pointee type.
 absl::StatusOr<ir::TypeInfo> QualTypeToTypeInfo(clang::QualType type) {
   ir::TypeInfo info;
   type = type.getCanonicalType();
@@ -1002,15 +1006,116 @@ ir::LifetimePolicy AnnotationsToLifetimePolicy(const Annotations& ann) {
       ann.lifetime);
 }
 
+// Validates the annotations of a `SANDBOX_NULL_TERMINATED` pointer: the
+// pointee type, the direction, and the lifetime and context-binding
+// annotations that a buffer without a known size supports.
+absl::Status ValidateNullTerminatedAnnotations(
+    absl::string_view name, clang::QualType type, const Annotations& ann,
+    bool is_return_value, bool is_callback_param, bool is_pointee_contract) {
+  // Retaining a buffer records its extent so that a later call can size
+  // itself from the binding. A null-terminated string has no extent the
+  // caller can compute up front, so retaining one would allocate and copy a
+  // single element and record that as the bound size. `copy_from_and_bind`
+  // is unaffected: it reads the string back out of the sandbox and sizes the
+  // host copy from the result.
+  if (ann.context_bound.retain_and_bind.has_value()) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "pointer argument $0 cannot combine retain_and_bind with "
+        "null_terminated because the retained buffer has no known size. "
+        "Annotate it with an explicit element or byte size instead.",
+        name));
+  }
+  if (ann.context_bound.copy_from_and_bind.has_value()) {
+    clang::QualType bound_ptr = (is_return_value || is_pointee_contract) ? type
+                                : type->isPointerType() ? type->getPointeeType()
+                                                        : clang::QualType();
+    if (bound_ptr.isNull() || !bound_ptr->isPointerType() ||
+        !IsIntegerOrEnumType(bound_ptr->getPointeeType())) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1 with copy_from_and_bind_out_ptr and null_terminated must "
+          "point to an integer or enum type",
+          is_return_value ? "return pointer" : "pointer argument", name));
+    }
+    return absl::OkStatus();
+  }
+  if (is_return_value) {
+    if (std::holds_alternative<MallocLifetime>(ann.lifetime)) {
+      if (!type->isPointerType() ||
+          !IsIntegerOrEnumType(type->getPointeeType())) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "return pointer $0 with lifetime_malloc and null_terminated "
+            "must point to an integer or enum type",
+            name));
+      }
+      return absl::OkStatus();
+    }
+    if (!IsSupportedNullTerminatedGlobalStringType(type)) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "return pointer $0 is null-terminated but not a const char*", name));
+    }
+    if (!std::holds_alternative<SandboxGlobalLifetime>(ann.lifetime)) {
+      return absl::InvalidArgumentError(
+          absl::Substitute("function $0: null_terminated annotation for "
+                           "return values requires a lifetime annotation.",
+                           name));
+    }
+    return absl::OkStatus();
+  }
+
+  if (ann.ptr_dir == PointerDir::kIn) {
+    if (!ann.pointee_contract.has_value() &&
+        !IsSupportedNullTerminatedInputType(type)) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "pointer argument $0 is null-terminated but not an integer, "
+          "enum, or const struct pointer",
+          name));
+    }
+    return absl::OkStatus();
+  }
+
+  if (std::holds_alternative<SandboxGlobalLifetime>(ann.lifetime)) {
+    if (!IsSupportedOutParamNullTerminatedType(type) &&
+        !(is_pointee_contract &&
+          IsSupportedNullTerminatedGlobalStringType(type))) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "pointer argument $0 with lifetime_sandbox_global must "
+          "be a const char**",
+          name));
+    }
+    return absl::OkStatus();
+  }
+  if (std::holds_alternative<MallocLifetime>(ann.lifetime)) {
+    clang::QualType alloc_ptr =
+        is_pointee_contract ? type : type->getPointeeType();
+    if (!alloc_ptr->isPointerType() ||
+        !IsIntegerOrEnumType(alloc_ptr->getPointeeType())) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "pointer argument $0 with lifetime_malloc and null_terminated "
+          "must point to an integer or enum type",
+          name));
+    }
+    return absl::OkStatus();
+  }
+  if (ann.ptr_dir == PointerDir::kInOut && !is_callback_param &&
+      !is_pointee_contract && !ann.pointee_contract.has_value() &&
+      std::holds_alternative<std::monostate>(ann.lifetime) &&
+      IsSupportedInPlaceNullTerminatedInOutType(type)) {
+    return absl::OkStatus();
+  }
+  return absl::InvalidArgumentError(
+      absl::Substitute("pointer argument $0: null_terminated annotation for "
+                       "output requires a lifetime annotation.",
+                       name));
+}
+
 // Validates annotations against parameter type and semantics.
-absl::Status ValidateParamAnnotations(absl::string_view name,
-                                      clang::QualType type, Annotations& ann,
-                                      bool is_return_value,
-                                      bool is_callback_param,
-                                      bool is_pointee_contract = false) {
+absl::Status ValidateParamAnnotations(
+    absl::string_view name, clang::QualType type, const Annotations& ann,
+    bool is_return_value, bool is_callback_param, bool is_pointee_contract) {
   // Validate that raw buffer pointers have an explicit direction annotation.
-  // Function pointers, pointer-to-pointers and callback parameters (which are
-  // defaulted just below) are exempted.
+  // Function pointers, pointer-to-pointers and callback parameters (which
+  // `CheckCallbackParamAnnotations` validates and defaults upfront) are
+  // exempted.
   //
   // Return values are exempted because they do not take an explicit direction
   // annotation. For function return values, `ParseAnnotations` sets `kOut` when
@@ -1028,23 +1133,9 @@ absl::Status ValidateParamAnnotations(absl::string_view name,
                              !type->isFunctionPointerType();
     if ((is_buffer_pointer || ann.pointee_contract.has_value()) &&
         !ann.ptr_dir.has_value()) {
-      return absl::InvalidArgumentError(
-          absl::Substitute("argument $0 with type $1: missing sandbox "
-                           "annotation",
-                           name, type.getAsString()));
-    }
-  }
-
-  // TODO(b/561450349): Harmonize pointer direction defaulting for callback
-  // parameters with regular function parameters (which require explicit
-  // annotations).
-  if (is_callback_param && type->isPointerType() &&
-      !type->isFunctionPointerType() && !ann.ptr_dir.has_value()) {
-    if (type->getPointeeType().isConstQualified()) {
-      ann.ptr_dir = PointerDir::kIn;
-    } else {
-      return absl::InvalidArgumentError(
-          absl::Substitute("callback parameter $0: unknown direction", name));
+      return absl::InvalidArgumentError(absl::Substitute(
+          "argument $0 with type $1: missing sandbox annotation", name,
+          type.getAsString()));
     }
   }
 
@@ -1092,10 +1183,6 @@ absl::Status ValidateParamAnnotations(absl::string_view name,
           "pointee contract on the outer pointer; place it on the pointer "
           "typedef declaration instead",
           name));
-    }
-    if (is_return_value) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "return pointer $0 cannot have a pointee contract", name));
     }
     if (!std::holds_alternative<std::monostate>(ann.lifetime)) {
       return absl::InvalidArgumentError(absl::Substitute(
@@ -1212,94 +1299,9 @@ absl::Status ValidateParamAnnotations(absl::string_view name,
   }
 
   if (std::holds_alternative<NullTerminated>(ann.size_type)) {
-    // Retaining a buffer records its extent so that a later call can size
-    // itself from the binding. A null-terminated string has no extent the
-    // caller can compute up front, so retaining one would allocate and copy a
-    // single element and record that as the bound size. `copy_from_and_bind`
-    // is unaffected: it reads the string back out of the sandbox and sizes the
-    // host copy from the result.
-    if (ann.context_bound.retain_and_bind.has_value()) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "pointer argument $0 cannot combine retain_and_bind with "
-          "null_terminated because the retained buffer has no known size. "
-          "Annotate it with an explicit element or byte size instead.",
-          name));
-    }
-    if (ann.context_bound.copy_from_and_bind.has_value()) {
-      clang::QualType bound_ptr =
-          (is_return_value || is_pointee_contract) ? type
-          : type->isPointerType()                  ? type->getPointeeType()
-                                                   : clang::QualType();
-      if (bound_ptr.isNull() || !bound_ptr->isPointerType() ||
-          !IsIntegerOrEnumType(bound_ptr->getPointeeType())) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "$0 $1 with copy_from_and_bind_out_ptr and null_terminated must "
-            "point to an integer or enum type",
-            is_return_value ? "return pointer" : "pointer argument", name));
-      }
-    } else {
-      if (is_return_value) {
-        if (std::holds_alternative<MallocLifetime>(ann.lifetime)) {
-          if (!type->isPointerType() ||
-              !IsIntegerOrEnumType(type->getPointeeType())) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "return pointer $0 with lifetime_malloc and null_terminated "
-                "must point to an integer or enum type",
-                name));
-          }
-        } else {
-          if (!IsSupportedNullTerminatedGlobalStringType(type)) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "return pointer $0 is null-terminated but not a const char*",
-                name));
-          }
-          if (!std::holds_alternative<SandboxGlobalLifetime>(ann.lifetime)) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "function $0: null_terminated annotation for "
-                "return values requires a lifetime annotation.",
-                name));
-          }
-        }
-      } else if (ann.ptr_dir == PointerDir::kIn) {
-        if (!ann.pointee_contract.has_value() &&
-            !IsSupportedNullTerminatedInputType(type)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "pointer argument $0 is null-terminated but not an integer, "
-              "enum, or const struct pointer",
-              name));
-        }
-      } else if (ann.ptr_dir != PointerDir::kIn) {
-        if (std::holds_alternative<SandboxGlobalLifetime>(ann.lifetime)) {
-          if (!IsSupportedOutParamNullTerminatedType(type) &&
-              !(is_pointee_contract &&
-                IsSupportedNullTerminatedGlobalStringType(type))) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "pointer argument $0 with lifetime_sandbox_global must "
-                "be a const char**",
-                name));
-          }
-        } else if (std::holds_alternative<MallocLifetime>(ann.lifetime)) {
-          clang::QualType alloc_ptr =
-              is_pointee_contract ? type : type->getPointeeType();
-          if (!alloc_ptr->isPointerType() ||
-              !IsIntegerOrEnumType(alloc_ptr->getPointeeType())) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "pointer argument $0 with lifetime_malloc and null_terminated "
-                "must point to an integer or enum type",
-                name));
-          }
-        } else if (!(ann.ptr_dir == PointerDir::kInOut && !is_callback_param &&
-                     !is_pointee_contract &&
-                     !ann.pointee_contract.has_value() &&
-                     std::holds_alternative<std::monostate>(ann.lifetime) &&
-                     IsSupportedInPlaceNullTerminatedInOutType(type))) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "pointer argument $0: null_terminated annotation for "
-              "output requires a lifetime annotation.",
-              name));
-        }
-      }
-    }
+    ABSL_RETURN_IF_ERROR(ValidateNullTerminatedAnnotations(
+        name, type, ann, is_return_value, is_callback_param,
+        is_pointee_contract));
   }
 
   return absl::OkStatus();
@@ -1478,6 +1480,378 @@ absl::StatusOr<std::vector<Annotations>> ResolveCallbackParamAnnotations(
   return result;
 }
 
+// Infers deep `StructSync` entries automatically from `SANDBOX_ANNOTATE_STRUCT`
+// member annotations when `type` is a single struct pointer, sized struct
+// array, or null-terminated `const` struct array without an explicit
+// `SANDBOX_STRUCT_SYNC` / `SANDBOX_SHALLOW_SYNC`.
+void InferStructSyncFromRecordAnnotations(absl::string_view name,
+                                          clang::QualType type,
+                                          const clang::ASTContext& context,
+                                          const ConversionContext& conv_ctx,
+                                          Annotations& ann,
+                                          std::string& copyability_reason) {
+  const bool is_null_terminated_struct_array =
+      ann.ptr_dir == PointerDir::kIn &&
+      std::holds_alternative<NullTerminated>(ann.size_type);
+  const bool is_sized_struct_array =
+      (ann.ptr_dir == PointerDir::kIn || ann.ptr_dir == PointerDir::kOut ||
+       ann.ptr_dir == PointerDir::kInOut) &&
+      !std::holds_alternative<std::monostate>(ann.size_type) &&
+      !std::holds_alternative<NullTerminated>(ann.size_type) &&
+      !HasSizedByOutparam(ann.size_type);
+  const bool is_single_struct_ptr =
+      std::holds_alternative<std::monostate>(ann.size_type) &&
+      (ann.ptr_dir == PointerDir::kIn || ann.ptr_dir == PointerDir::kOut ||
+       ann.ptr_dir == PointerDir::kInOut);
+  if ((!is_null_terminated_struct_array && !is_sized_struct_array &&
+       !is_single_struct_ptr) ||
+      !ann.struct_sync.empty() || ann.shallow_struct_sync) {
+    return;
+  }
+
+  const auto* record_decl = type->getPointeeType()->getAsRecordDecl();
+  if (record_decl == nullptr || record_decl->getDefinition() == nullptr ||
+      !type->getPointeeType().isTriviallyCopyableType(context) ||
+      record_decl->getDefinition()->hasFlexibleArrayMember()) {
+    return;
+  }
+
+  std::vector<StructSync> inferred_syncs;
+  auto infer_record_syncs = [&](auto& self, const clang::RecordDecl* cur_record,
+                                absl::string_view access_prefix) -> bool {
+    if (cur_record == nullptr) {
+      return false;
+    }
+    cur_record = cur_record->getDefinition();
+    if (cur_record == nullptr || cur_record->hasFlexibleArrayMember()) {
+      return false;
+    }
+    // Inferred syncs can only name fields of the record itself, but the struct
+    // copy also includes the fields of its C++ bases. Thus, check the bases
+    // like a by-value struct: a pointer field in a base (other than
+    // SANDBOX_OPAQUE_PTR) stops the inference. The final
+    // `IsDeeplyTriviallyCopyableType()` check then reports it, so the struct
+    // sync does not silently scrub the field to nullptr.
+    if (const auto* cxx_record =
+            llvm::dyn_cast<clang::CXXRecordDecl>(cur_record)) {
+      for (const clang::CXXBaseSpecifier& base : cxx_record->bases()) {
+        if (!IsDeeplyTriviallyCopyableType(
+                context, base.getType(), conv_ctx, /*reason=*/nullptr,
+                /*in_array=*/false, /*in_callback=*/false,
+                /*in_union=*/false, /*in_base=*/true)) {
+          return false;
+        }
+      }
+    }
+    const RecordAnnotations* rec_ann = conv_ctx.FindRecord(*cur_record);
+    std::string bad_union_field;
+    if (cur_record->isUnion()) {
+      if (HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
+        copyability_reason = absl::Substitute(
+            "union '$0' field $1 cannot carry synchronized buffer, malloc, or "
+            "callback annotations",
+            cur_record->getNameAsString(), bad_union_field);
+        return false;
+      }
+      for (const clang::FieldDecl* ufield : cur_record->fields()) {
+        const DataMemberAnnotations* umember =
+            rec_ann != nullptr ? rec_ann->FindMember(ufield->getName())
+                               : nullptr;
+        if (umember != nullptr &&
+            umember->ptr_dir == PointerDir::kSandboxOpaque) {
+          continue;
+        }
+        std::string field_reason;
+        if (!IsDeeplyTriviallyCopyableType(
+                context, ufield->getType(), conv_ctx, &field_reason,
+                /*in_array=*/false, /*in_callback=*/false,
+                /*in_union=*/true)) {
+          copyability_reason = absl::Substitute(
+              "field $0 of '$1': $2", ufield->getNameAsString(),
+              cur_record->getNameAsString(), field_reason);
+          return false;
+        }
+      }
+      return true;
+    }
+    for (const clang::FieldDecl* field : cur_record->fields()) {
+      llvm::StringRef field_name = field->getName();
+      const DataMemberAnnotations* matched_member =
+          rec_ann != nullptr ? rec_ann->FindMember(field_name) : nullptr;
+      if (matched_member != nullptr) {
+        if (matched_member->ptr_dir == PointerDir::kSandboxOpaque ||
+            matched_member->callback_typedef.has_value()) {
+          continue;
+        }
+        if (!std::holds_alternative<std::monostate>(
+                matched_member->size_type) &&
+            field->getType()->isPointerType() &&
+            !field->getType()->isFunctionPointerType() &&
+            (!std::holds_alternative<NullTerminated>(
+                 matched_member->size_type) ||
+             IsSupportedNullTerminatedInputType(field->getType()))) {
+          // The pointed-to buffer is copied as raw bytes, and callback fields
+          // inside it are never translated (`collect_callbacks` only follows
+          // by-value struct fields). Check it as an array so such callback
+          // fields are rejected instead of copying host function pointers
+          // across the sandbox boundary.
+          std::string pointee_reason;
+          if (!IsByteSizedVoidPtr(field->getType(),
+                                  matched_member->size_type) &&
+              !IsDeeplyTriviallyCopyableType(
+                  context, field->getType()->getPointeeType(), conv_ctx,
+                  &pointee_reason, /*in_array=*/true)) {
+            copyability_reason = absl::Substitute(
+                "field $0 of '$1': $2", std::string(field_name),
+                type->getPointeeType().getAsString(), pointee_reason);
+            return false;
+          }
+          const bool is_const_or_null_term =
+              field->getType()->getPointeeType().isConstQualified() ||
+              std::holds_alternative<NullTerminated>(matched_member->size_type);
+          if (is_null_terminated_struct_array &&
+              (!field->getType()->getPointeeType().isConstQualified() ||
+               !std::holds_alternative<std::monostate>(
+                   matched_member->lifetime))) {
+            copyability_reason = absl::Substitute(
+                "field $0 of '$1': null-terminated struct array requires const "
+                "non-malloc pointee",
+                std::string(field_name), type->getPointeeType().getAsString());
+            return false;
+          }
+          const bool is_malloc_out = std::holds_alternative<MallocLifetime>(
+                                         matched_member->lifetime) &&
+                                     *ann.ptr_dir != PointerDir::kIn;
+          if ((is_single_struct_ptr || is_sized_struct_array) &&
+              !is_malloc_out && *ann.ptr_dir == PointerDir::kOut) {
+            copyability_reason = absl::Substitute(
+                "field $0 of '$1': caller-allocated pointer field on out_ptr "
+                "struct requires inout_ptr on the struct parameter",
+                std::string(field_name), type->getPointeeType().getAsString());
+            return false;
+          }
+          PointerDir member_dir =
+              is_malloc_out
+                  ? PointerDir::kOut
+                  : ((is_null_terminated_struct_array || is_const_or_null_term)
+                         ? PointerDir::kIn
+                         : *ann.ptr_dir);
+          inferred_syncs.push_back(StructSync{
+              .access_path =
+                  absl::StrCat(access_prefix, field->getNameAsString()),
+              .ptr_dir = member_dir,
+              .lifetime = is_malloc_out ? PointerLifetime{MallocLifetime{}}
+                                        : PointerLifetime{},
+          });
+          continue;
+        }
+      }
+      if (const auto* nested_record = field->getType()->getAsRecordDecl();
+          nested_record != nullptr && !field_name.empty() &&
+          field->getType().isTriviallyCopyableType(context)) {
+        if (self(self, nested_record,
+                 absl::StrCat(access_prefix, field->getNameAsString(), "."))) {
+          continue;
+        }
+        return false;
+      }
+      std::string field_reason;
+      if (!IsDeeplyTriviallyCopyableType(context, field->getType(), conv_ctx,
+                                         &field_reason)) {
+        copyability_reason =
+            field_name.empty()
+                ? absl::Substitute("anonymous member of '$0': $1",
+                                   type->getPointeeType().getAsString(),
+                                   field_reason)
+                : absl::Substitute(
+                      "field $0 of '$1': $2", std::string(field_name),
+                      type->getPointeeType().getAsString(), field_reason);
+        return false;
+      }
+    }
+    return true;
+  };
+
+  if (infer_record_syncs(infer_record_syncs, record_decl,
+                         absl::StrCat(name, "->")) &&
+      !inferred_syncs.empty()) {
+    ann.struct_sync = std::move(inferred_syncs);
+  }
+}
+
+// Checks that the pointee of a pointer parameter or return value can be
+// copied across the sandbox boundary, or that the annotations describe how to
+// marshal it (struct sync, byte-sized `void*`, `lifetime_sandbox_global`
+// strings, `lifetime_malloc` and `copy_from_and_bind_out_ptr` outparams).
+//
+// Also fills in `ann.struct_sync`: for a pointer to an annotated struct
+// without explicit struct syncs, `InferStructSyncFromRecordAnnotations`
+// infers them from the `SANDBOX_ANNOTATE_STRUCT` member annotations.
+absl::Status ValidateBufferPointeeType(absl::string_view name,
+                                       clang::QualType type,
+                                       const ParamSource& source,
+                                       const ir::TypeInfo& type_info,
+                                       Annotations& ann,
+                                       const ConversionContext& conv_ctx) {
+  if (const auto* fp = std::get_if<FunctionParamSource>(&source);
+      fp != nullptr && ann.context_bound.copy_from_and_bind.has_value() &&
+      !IsSupportedOutParamContextBoundType(fp->decl->getASTContext(), type,
+                                           conv_ctx)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "pointer argument $0 has unsupported pointee type", name));
+  }
+
+  // Note: functors need no exemption here; they are record types, so they
+  // never satisfy isPointerType().
+  if (!type->isPointerType() || ann.pointee_contract.has_value() ||
+      (!ann.ptr_dir.has_value() && type->getPointeeType()->isPointerType()) ||
+      type->isFunctionPointerType() ||
+      ann.ptr_dir == PointerDir::kSandboxOpaque ||
+      ann.ptr_dir == PointerDir::kHostOpaque ||
+      type_info.kind == ir::TypeKind::kString ||
+      (type_info.is_pointer() && type_info.is_pointee_string())) {
+    return absl::OkStatus();
+  }
+
+  const bool is_return_value =
+      std::holds_alternative<FunctionReturnSource>(source) ||
+      std::holds_alternative<CallbackReturnSource>(source);
+  const bool is_callback_param =
+      std::holds_alternative<CallbackParamSource>(source);
+  const bool is_pointee_contract =
+      std::holds_alternative<PointeeContractSource>(source);
+  const clang::ASTContext* ast_ctx = GetASTContext(source);
+
+  auto is_supported_malloc_ptr = [&](clang::QualType alloc_ptr) {
+    if (ast_ctx == nullptr || !alloc_ptr->isPointerType() ||
+        alloc_ptr->isFunctionPointerType()) {
+      return false;
+    }
+    if (IsByteSizedVoidPtr(alloc_ptr, ann.size_type)) {
+      return true;
+    }
+    return IsDeeplyTriviallyCopyableType(*ast_ctx, alloc_ptr->getPointeeType(),
+                                         conv_ctx, /*reason=*/nullptr,
+                                         /*in_array=*/true);
+  };
+
+  if ((std::holds_alternative<FunctionParamSource>(source) ||
+       is_callback_param || is_pointee_contract) &&
+      ast_ctx != nullptr) {
+    const clang::ASTContext& context = *ast_ctx;
+    std::string copyability_reason;
+    if (!is_callback_param && !is_pointee_contract) {
+      InferStructSyncFromRecordAnnotations(name, type, context, conv_ctx, ann,
+                                           copyability_reason);
+    }
+    if (ann.shallow_struct_sync || !ann.struct_sync.empty()) {
+      clang::QualType pointee_type = type->getPointeeType();
+      const clang::RecordDecl* record_decl = pointee_type->getAsRecordDecl();
+      const clang::RecordDecl* record_def =
+          record_decl != nullptr ? record_decl->getDefinition() : nullptr;
+      if (record_def == nullptr) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "pointer argument $0 has unsupported pointee type: '$1' is an "
+            "incomplete type",
+            name, pointee_type.getAsString()));
+      }
+      if (!pointee_type.isTriviallyCopyableType(context)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "pointer argument $0 has unsupported pointee type: '$1' is not "
+            "trivially copyable",
+            name, pointee_type.getAsString()));
+      }
+      auto check_no_fam = [&](auto& self,
+                              const clang::RecordDecl& rec) -> absl::Status {
+        if (rec.hasFlexibleArrayMember()) {
+          return absl::InvalidArgumentError(absl::Substitute(
+              "pointer argument $0 has unsupported pointee type: '$1' has a "
+              "flexible array member",
+              name, pointee_type.getAsString()));
+        }
+        if (const auto* cxx_rec = llvm::dyn_cast<clang::CXXRecordDecl>(&rec)) {
+          for (const clang::CXXBaseSpecifier& base : cxx_rec->bases()) {
+            const clang::RecordDecl* base_rec =
+                base.getType()->getAsRecordDecl();
+            if (base_rec != nullptr && base_rec->getDefinition() != nullptr) {
+              ABSL_RETURN_IF_ERROR(self(self, *base_rec->getDefinition()));
+            }
+          }
+        }
+        for (const clang::FieldDecl* f : rec.fields()) {
+          clang::QualType elem =
+              f->getASTContext().getBaseElementType(f->getType());
+          if (const clang::RecordDecl* nested = elem->getAsRecordDecl()) {
+            const clang::RecordDecl* nested_def = nested->getDefinition();
+            if (nested_def == nullptr) {
+              return absl::InvalidArgumentError(absl::Substitute(
+                  "pointer argument $0 has unsupported pointee type: field "
+                  "$1 of '$2' has incomplete type",
+                  name, f->getNameAsString(), pointee_type.getAsString()));
+            }
+            ABSL_RETURN_IF_ERROR(self(self, *nested_def));
+          }
+        }
+        return absl::OkStatus();
+      };
+      return check_no_fam(check_no_fam, *record_def);
+    }
+    // `copyability_reason` is set only when this check runs and fails, which is
+    // exactly when the chain below can reach the error return.
+    if (IsDeeplyTriviallyCopyableType(
+            context, type->getPointeeType(), conv_ctx,
+            copyability_reason.empty() ? &copyability_reason : nullptr,
+            /*in_array=*/false, /*in_callback=*/is_callback_param)) {
+      return absl::OkStatus();
+    }
+    if (IsByteSizedVoidPtr(type, ann.size_type)) {
+      return absl::OkStatus();
+    }
+    if (std::holds_alternative<NullTerminated>(ann.size_type) &&
+        std::holds_alternative<SandboxGlobalLifetime>(ann.lifetime) &&
+        ann.ptr_dir != PointerDir::kIn &&
+        (IsSupportedOutParamNullTerminatedType(type) ||
+         (is_pointee_contract &&
+          IsSupportedNullTerminatedGlobalStringType(type)))) {
+      return absl::OkStatus();
+    }
+    if (std::holds_alternative<MallocLifetime>(ann.lifetime) &&
+        ann.ptr_dir == PointerDir::kOut &&
+        is_supported_malloc_ptr(is_pointee_contract ? type
+                                                    : type->getPointeeType())) {
+      return absl::OkStatus();
+    }
+    if (ann.context_bound.copy_from_and_bind.has_value() &&
+        ann.ptr_dir == PointerDir::kOut &&
+        (IsSupportedOutParamContextBoundType(context, type, conv_ctx) ||
+         (is_pointee_contract &&
+          IsDeeplyTriviallyCopyableType(context, type->getPointeeType(),
+                                        conv_ctx)))) {
+      return absl::OkStatus();
+    }
+    return absl::InvalidArgumentError(
+        absl::Substitute("pointer argument $0 has unsupported pointee type: $1",
+                         name, copyability_reason));
+  }
+
+  if (is_return_value &&
+      !(IsSupportedArithmeticType(type->getPointeeType()) ||
+        type->getPointeeType()->isEnumeralType()) &&
+      !std::holds_alternative<AliasHostPtrLifetime>(ann.lifetime) &&
+      !std::holds_alternative<AliasCallbackReturnLifetime>(ann.lifetime) &&
+      !(std::holds_alternative<MallocLifetime>(ann.lifetime) &&
+        is_supported_malloc_ptr(type))) {
+    const auto* fr = std::get_if<FunctionReturnSource>(&source);
+    if (fr == nullptr || !ann.context_bound.copy_from_and_bind.has_value() ||
+        !IsDeeplyTriviallyCopyableType(fr->decl->getASTContext(),
+                                       type->getPointeeType(), conv_ctx)) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "return pointer $0 has unsupported pointee type", name));
+    }
+  }
+  return absl::OkStatus();
+}
+
 absl::StatusOr<ir::Parameter> ConvertParameterToIR(
     absl::string_view name, clang::QualType type, const ParamSource& source,
     const ConversionContext& conv_ctx) {
@@ -1520,384 +1894,22 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
           },
           source));
 
-  if (!is_return_value && !ann.pointee_contract.has_value()) {
-    if (const clang::TypedefNameDecl* pt_td = FindPointeeTypedef(type)) {
-      if (conv_ctx.pointee_contracts.contains(pt_td->getNameAsString())) {
-        ann.pointee_contract = pt_td->getNameAsString();
-      }
-    }
+  if (!is_return_value) {
+    MaybeAttachPointeeContract(type, conv_ctx, ann);
   }
-
   ABSL_RETURN_IF_ERROR(
       ValidateParamAnnotations(name, type, ann, is_return_value,
                                is_callback_param, is_pointee_contract));
 
   ABSL_ASSIGN_OR_RETURN(ir::TypeInfo type_info, QualTypeToTypeInfo(type));
-
   ir::Parameter ir_param{
       .name = std::string(name),
       .type = std::move(type_info),
       .is_return_value = is_return_value,
   };
 
-  if (const auto* fp = std::get_if<FunctionParamSource>(&source);
-      fp != nullptr && ann.context_bound.copy_from_and_bind.has_value() &&
-      !IsSupportedOutParamContextBoundType(fp->decl->getASTContext(), type,
-                                           conv_ctx)) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "pointer argument $0 has unsupported pointee type", name));
-  }
-
-  // Note: functors need no exemption here; they are record types, so they
-  // never satisfy isPointerType().
-  if (type->isPointerType() && !ann.pointee_contract.has_value() &&
-      (ann.ptr_dir.has_value() || !type->getPointeeType()->isPointerType()) &&
-      !type->isFunctionPointerType() &&
-      ann.ptr_dir != PointerDir::kSandboxOpaque &&
-      ann.ptr_dir != PointerDir::kHostOpaque &&
-      !(ir_param.type.kind == ir::TypeKind::kString ||
-        (ir_param.type.is_pointer() && ir_param.type.is_pointee_string()))) {
-    const clang::ASTContext* ast_ctx = GetASTContext(source);
-    auto is_supported_malloc_ptr = [&](clang::QualType alloc_ptr) {
-      if (ast_ctx == nullptr || !alloc_ptr->isPointerType() ||
-          alloc_ptr->isFunctionPointerType()) {
-        return false;
-      }
-      if ((std::holds_alternative<ByteSizedBy>(ann.size_type) ||
-           (std::holds_alternative<SizedByBinding>(ann.size_type) &&
-            !std::get<SizedByBinding>(ann.size_type).is_elem_sized)) &&
-          IsSupportedArgByteSizedByType(alloc_ptr)) {
-        return true;
-      }
-      return IsDeeplyTriviallyCopyableType(
-          *ast_ctx, alloc_ptr->getPointeeType(), conv_ctx,
-          /*reason=*/nullptr, /*in_array=*/true);
-    };
-    if ((std::holds_alternative<FunctionParamSource>(source) ||
-         std::holds_alternative<CallbackParamSource>(source) ||
-         is_pointee_contract) &&
-        ast_ctx != nullptr) {
-      const clang::ASTContext& context = *ast_ctx;
-      std::string copyability_reason;
-      const bool is_null_terminated_struct_array =
-          ann.ptr_dir == PointerDir::kIn &&
-          std::holds_alternative<NullTerminated>(ann.size_type);
-      const bool is_sized_struct_array =
-          (ann.ptr_dir == PointerDir::kIn || ann.ptr_dir == PointerDir::kOut ||
-           ann.ptr_dir == PointerDir::kInOut) &&
-          ((std::holds_alternative<ElemSizedBy>(ann.size_type) &&
-            !std::get<ElemSizedBy>(ann.size_type)
-                 .sized_by_outparam_data.has_value()) ||
-           (std::holds_alternative<ByteSizedBy>(ann.size_type) &&
-            !std::get<ByteSizedBy>(ann.size_type)
-                 .sized_by_outparam_data.has_value()) ||
-           std::holds_alternative<SizedByBinding>(ann.size_type));
-      const bool is_single_struct_ptr =
-          std::holds_alternative<std::monostate>(ann.size_type) &&
-          (ann.ptr_dir == PointerDir::kIn || ann.ptr_dir == PointerDir::kOut ||
-           ann.ptr_dir == PointerDir::kInOut);
-      if (!is_callback_param && !is_pointee_contract &&
-          (is_null_terminated_struct_array || is_sized_struct_array ||
-           is_single_struct_ptr) &&
-          ann.struct_sync.empty() && !ann.shallow_struct_sync) {
-        if (const auto* record_decl = type->getPointeeType()->getAsRecordDecl();
-            record_decl != nullptr && record_decl->getDefinition() != nullptr &&
-            type->getPointeeType().isTriviallyCopyableType(context) &&
-            !record_decl->getDefinition()->hasFlexibleArrayMember()) {
-          std::vector<StructSync> inferred_syncs;
-          auto infer_record_syncs =
-              [&](auto& self, const clang::RecordDecl* cur_record,
-                  absl::string_view access_prefix) -> bool {
-            if (cur_record == nullptr) {
-              return false;
-            }
-            cur_record = cur_record->getDefinition();
-            if (cur_record == nullptr || cur_record->hasFlexibleArrayMember()) {
-              return false;
-            }
-            // Inferred syncs can only name fields of the record itself, but
-            // the struct copy also includes the fields of its C++ bases. Thus,
-            // check the bases like a by-value struct: a pointer field in a base
-            // (other than SANDBOX_OPAQUE_PTR) stops the inference. The final
-            // `IsDeeplyTriviallyCopyableType()` check then reports it, so the
-            // struct sync does not silently scrub the field to nullptr.
-            if (const auto* cxx_record =
-                    llvm::dyn_cast<clang::CXXRecordDecl>(cur_record)) {
-              for (const clang::CXXBaseSpecifier& base : cxx_record->bases()) {
-                if (!IsDeeplyTriviallyCopyableType(
-                        context, base.getType(), conv_ctx, /*reason=*/nullptr,
-                        /*in_array=*/false, /*in_callback=*/false,
-                        /*in_union=*/false, /*in_base=*/true)) {
-                  return false;
-                }
-              }
-            }
-            const RecordAnnotations* rec_ann =
-                LookupRecordAnnotations(*cur_record, conv_ctx);
-            std::string bad_union_field;
-            if (cur_record->isUnion()) {
-              if (HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
-                copyability_reason = absl::Substitute(
-                    "union '$0' field $1 cannot carry synchronized buffer, "
-                    "malloc, or callback annotations",
-                    cur_record->getNameAsString(), bad_union_field);
-                return false;
-              }
-              for (const clang::FieldDecl* ufield : cur_record->fields()) {
-                bool is_opaque = false;
-                if (rec_ann != nullptr && !ufield->getName().empty()) {
-                  for (const auto& member_ann : rec_ann->member_annotations) {
-                    if (member_ann.name == ufield->getName()) {
-                      is_opaque =
-                          (member_ann.ptr_dir == PointerDir::kSandboxOpaque);
-                      break;
-                    }
-                  }
-                }
-                if (is_opaque) {
-                  continue;
-                }
-                std::string field_reason;
-                if (!IsDeeplyTriviallyCopyableType(
-                        context, ufield->getType(), conv_ctx, &field_reason,
-                        /*in_array=*/false, /*in_callback=*/false,
-                        /*in_union=*/true)) {
-                  copyability_reason = absl::Substitute(
-                      "field $0 of '$1': $2", ufield->getNameAsString(),
-                      cur_record->getNameAsString(), field_reason);
-                  return false;
-                }
-              }
-              return true;
-            }
-            for (const clang::FieldDecl* field : cur_record->fields()) {
-              llvm::StringRef field_name = field->getName();
-              const DataMemberAnnotations* matched_member = nullptr;
-              if (rec_ann != nullptr && !field_name.empty()) {
-                for (const auto& member_ann : rec_ann->member_annotations) {
-                  if (member_ann.name == field_name) {
-                    matched_member = &member_ann;
-                    break;
-                  }
-                }
-              }
-              if (matched_member != nullptr) {
-                if (matched_member->ptr_dir == PointerDir::kSandboxOpaque ||
-                    matched_member->callback_typedef.has_value()) {
-                  continue;
-                }
-                if (!std::holds_alternative<std::monostate>(
-                        matched_member->size_type) &&
-                    field->getType()->isPointerType() &&
-                    !field->getType()->isFunctionPointerType() &&
-                    (!std::holds_alternative<NullTerminated>(
-                         matched_member->size_type) ||
-                     IsSupportedNullTerminatedInputType(field->getType()))) {
-                  const bool is_void_byte_sized =
-                      (std::holds_alternative<ByteSizedBy>(
-                           matched_member->size_type) ||
-                       (std::holds_alternative<SizedByBinding>(
-                            matched_member->size_type) &&
-                        !std::get<SizedByBinding>(matched_member->size_type)
-                             .is_elem_sized)) &&
-                      IsSupportedArgByteSizedByType(field->getType());
-                  // The pointed-to buffer is copied as raw bytes, and callback
-                  // fields inside it are never translated (`collect_callbacks`
-                  // only follows by-value struct fields). Check it as an array
-                  // so such callback fields are rejected instead of copying
-                  // host function pointers across the sandbox boundary.
-                  std::string pointee_reason;
-                  if (!is_void_byte_sized &&
-                      !IsDeeplyTriviallyCopyableType(
-                          context, field->getType()->getPointeeType(), conv_ctx,
-                          &pointee_reason, /*in_array=*/true)) {
-                    copyability_reason = absl::Substitute(
-                        "field $0 of '$1': $2", std::string(field_name),
-                        type->getPointeeType().getAsString(), pointee_reason);
-                    return false;
-                  }
-                  const bool is_const_or_null_term =
-                      field->getType()->getPointeeType().isConstQualified() ||
-                      std::holds_alternative<NullTerminated>(
-                          matched_member->size_type);
-                  if (is_null_terminated_struct_array &&
-                      (!field->getType()->getPointeeType().isConstQualified() ||
-                       !std::holds_alternative<std::monostate>(
-                           matched_member->lifetime))) {
-                    copyability_reason = absl::Substitute(
-                        "field $0 of '$1': null-terminated struct array "
-                        "requires const non-malloc pointee",
-                        std::string(field_name),
-                        type->getPointeeType().getAsString());
-                    return false;
-                  }
-                  const bool is_malloc_out =
-                      std::holds_alternative<MallocLifetime>(
-                          matched_member->lifetime) &&
-                      *ann.ptr_dir != PointerDir::kIn;
-                  if ((is_single_struct_ptr || is_sized_struct_array) &&
-                      !is_malloc_out && *ann.ptr_dir == PointerDir::kOut) {
-                    copyability_reason = absl::Substitute(
-                        "field $0 of '$1': caller-allocated pointer field on "
-                        "out_ptr struct requires inout_ptr on the struct "
-                        "parameter",
-                        std::string(field_name),
-                        type->getPointeeType().getAsString());
-                    return false;
-                  }
-                  PointerDir member_dir =
-                      is_malloc_out ? PointerDir::kOut
-                                    : ((is_null_terminated_struct_array ||
-                                        is_const_or_null_term)
-                                           ? PointerDir::kIn
-                                           : *ann.ptr_dir);
-                  inferred_syncs.push_back(StructSync{
-                      .access_path =
-                          absl::StrCat(access_prefix, field->getNameAsString()),
-                      .ptr_dir = member_dir,
-                      .lifetime = is_malloc_out
-                                      ? PointerLifetime{MallocLifetime{}}
-                                      : PointerLifetime{},
-                  });
-                  continue;
-                }
-              }
-              if (const auto* nested_record =
-                      field->getType()->getAsRecordDecl();
-                  nested_record != nullptr && !field_name.empty() &&
-                  field->getType().isTriviallyCopyableType(context)) {
-                if (self(self, nested_record,
-                         absl::StrCat(access_prefix, field->getNameAsString(),
-                                      "."))) {
-                  continue;
-                }
-                return false;
-              }
-              std::string field_reason;
-              if (!IsDeeplyTriviallyCopyableType(context, field->getType(),
-                                                 conv_ctx, &field_reason)) {
-                copyability_reason =
-                    field_name.empty()
-                        ? absl::Substitute("anonymous member of '$0': $1",
-                                           type->getPointeeType().getAsString(),
-                                           field_reason)
-                        : absl::Substitute("field $0 of '$1': $2",
-                                           std::string(field_name),
-                                           type->getPointeeType().getAsString(),
-                                           field_reason);
-                return false;
-              }
-            }
-            return true;
-          };
-          if (infer_record_syncs(infer_record_syncs, record_decl,
-                                 absl::StrCat(name, "->")) &&
-              !inferred_syncs.empty()) {
-            ann.struct_sync = std::move(inferred_syncs);
-          }
-        }
-      }
-      if (ann.shallow_struct_sync || !ann.struct_sync.empty()) {
-        clang::QualType pointee_type = type->getPointeeType();
-        const clang::RecordDecl* record_decl = pointee_type->getAsRecordDecl();
-        const clang::RecordDecl* record_def =
-            record_decl != nullptr ? record_decl->getDefinition() : nullptr;
-        if (record_def == nullptr) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "pointer argument $0 has unsupported pointee type: '$1' is an "
-              "incomplete type",
-              name, pointee_type.getAsString()));
-        }
-        if (!pointee_type.isTriviallyCopyableType(context)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "pointer argument $0 has unsupported pointee type: '$1' is not "
-              "trivially copyable",
-              name, pointee_type.getAsString()));
-        }
-        auto check_no_fam = [&](auto& self,
-                                const clang::RecordDecl& rec) -> absl::Status {
-          if (rec.hasFlexibleArrayMember()) {
-            return absl::InvalidArgumentError(absl::Substitute(
-                "pointer argument $0 has unsupported pointee type: '$1' has a "
-                "flexible array member",
-                name, pointee_type.getAsString()));
-          }
-          if (const auto* cxx_rec =
-                  llvm::dyn_cast<clang::CXXRecordDecl>(&rec)) {
-            for (const clang::CXXBaseSpecifier& base : cxx_rec->bases()) {
-              const clang::RecordDecl* base_rec =
-                  base.getType()->getAsRecordDecl();
-              if (base_rec != nullptr && base_rec->getDefinition() != nullptr) {
-                ABSL_RETURN_IF_ERROR(self(self, *base_rec->getDefinition()));
-              }
-            }
-          }
-          for (const clang::FieldDecl* f : rec.fields()) {
-            clang::QualType elem =
-                f->getASTContext().getBaseElementType(f->getType());
-            if (const clang::RecordDecl* nested = elem->getAsRecordDecl()) {
-              const clang::RecordDecl* nested_def = nested->getDefinition();
-              if (nested_def == nullptr) {
-                return absl::InvalidArgumentError(absl::Substitute(
-                    "pointer argument $0 has unsupported pointee type: field "
-                    "$1 of '$2' has incomplete type",
-                    name, f->getNameAsString(), pointee_type.getAsString()));
-              }
-              ABSL_RETURN_IF_ERROR(self(self, *nested_def));
-            }
-          }
-          return absl::OkStatus();
-        };
-        ABSL_RETURN_IF_ERROR(check_no_fam(check_no_fam, *record_def));
-      }
-      // Set only when the check below runs and fails, which is exactly when
-      // the chain can reach the error return.
-      if (!ann.shallow_struct_sync && ann.struct_sync.empty() &&
-          !IsDeeplyTriviallyCopyableType(
-              context, type->getPointeeType(), conv_ctx,
-              copyability_reason.empty() ? &copyability_reason : nullptr,
-              /*in_array=*/false, /*in_callback=*/is_callback_param) &&
-          !((std::holds_alternative<ByteSizedBy>(ann.size_type) ||
-             (std::holds_alternative<SizedByBinding>(ann.size_type) &&
-              !std::get<SizedByBinding>(ann.size_type).is_elem_sized)) &&
-            IsSupportedArgByteSizedByType(type)) &&
-          !(std::holds_alternative<NullTerminated>(ann.size_type) &&
-            std::holds_alternative<SandboxGlobalLifetime>(ann.lifetime) &&
-            ann.ptr_dir != PointerDir::kIn &&
-            (IsSupportedOutParamNullTerminatedType(type) ||
-             (is_pointee_contract &&
-              IsSupportedNullTerminatedGlobalStringType(type)))) &&
-          !(std::holds_alternative<MallocLifetime>(ann.lifetime) &&
-            ann.ptr_dir == PointerDir::kOut &&
-            is_supported_malloc_ptr(
-                is_pointee_contract ? type : type->getPointeeType())) &&
-          !(ann.context_bound.copy_from_and_bind.has_value() &&
-            ann.ptr_dir == PointerDir::kOut &&
-            (IsSupportedOutParamContextBoundType(context, type, conv_ctx) ||
-             (is_pointee_contract &&
-              IsDeeplyTriviallyCopyableType(context, type->getPointeeType(),
-                                            conv_ctx))))) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "pointer argument $0 has unsupported pointee type: $1", name,
-            copyability_reason));
-      }
-    } else if (is_return_value &&
-               !(IsSupportedArithmeticType(type->getPointeeType()) ||
-                 type->getPointeeType()->isEnumeralType()) &&
-               !std::holds_alternative<AliasHostPtrLifetime>(ann.lifetime) &&
-               !std::holds_alternative<AliasCallbackReturnLifetime>(
-                   ann.lifetime) &&
-               !(std::holds_alternative<MallocLifetime>(ann.lifetime) &&
-                 is_supported_malloc_ptr(type))) {
-      const auto* fr = std::get_if<FunctionReturnSource>(&source);
-      if (fr == nullptr || !ann.context_bound.copy_from_and_bind.has_value() ||
-          !IsDeeplyTriviallyCopyableType(fr->decl->getASTContext(),
-                                         type->getPointeeType(), conv_ctx)) {
-        return absl::InvalidArgumentError(absl::Substitute(
-            "return pointer $0 has unsupported pointee type", name));
-      }
-    }
-  }
+  ABSL_RETURN_IF_ERROR(ValidateBufferPointeeType(name, type, source,
+                                                 ir_param.type, ann, conv_ctx));
 
   if (ir_param.type.kind == ir::TypeKind::kVoid) {
     if (!is_return_value) {
@@ -2143,8 +2155,7 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
         if (def == nullptr) {
           return absl::OkStatus();
         }
-        const RecordAnnotations* rec_ann =
-            LookupRecordAnnotations(*def, conv_ctx);
+        const RecordAnnotations* rec_ann = conv_ctx.FindRecord(*def);
         std::string bad_union_field;
         if (def->isUnion() &&
             HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
@@ -2379,9 +2390,8 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
         }
       }
       const RecordAnnotations* rec_ann =
-          owner_record != nullptr
-              ? LookupRecordAnnotations(*owner_record, conv_ctx)
-              : nullptr;
+          owner_record != nullptr ? conv_ctx.FindRecord(*owner_record)
+                                  : nullptr;
       if (rec_ann != nullptr) {
         for (const auto& member_ann : rec_ann->member_annotations) {
           if (member_ann.name == ir_sync.member_name) {
@@ -2556,8 +2566,7 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
               bool in_array, bool in_union, bool enclosing_const,
               bool enclosing_non_public, absl::string_view unnameable_base,
               absl::string_view ambiguous_base) -> absl::Status {
-        const RecordAnnotations* rec_ann =
-            LookupRecordAnnotations(cur_rec, conv_ctx);
+        const RecordAnnotations* rec_ann = conv_ctx.FindRecord(cur_rec);
         std::string bad_union_field;
         if (cur_rec.isUnion() &&
             HasUnsoundUnionMemberAnnotations(rec_ann, &bad_union_field)) {
@@ -3298,14 +3307,7 @@ absl::StatusOr<InvokerConversion> ConvertCallbackTypedefToInvokerIR(
   for (unsigned i = 0; i < ftl->getNumParams(); ++i) {
     const clang::ParmVarDecl* param = ftl->getParam(i);
     Annotations param_ann = cb_typedef.params[i].annotations;
-    if (!param_ann.pointee_contract.has_value()) {
-      if (const clang::TypedefNameDecl* pt_td =
-              FindPointeeTypedef(param->getType())) {
-        if (conv_ctx.pointee_contracts.contains(pt_td->getNameAsString())) {
-          param_ann.pointee_contract = pt_td->getNameAsString();
-        }
-      }
-    }
+    MaybeAttachPointeeContract(param->getType(), conv_ctx, param_ann);
     if (param_ann.ptr_dir != PointerDir::kSandboxOpaque) {
       ABSL_RETURN_IF_ERROR(CheckCallbackParamAnnotations(
           decl.getASTContext(), cb_typedef.name, cb_typedef.params[i].name,

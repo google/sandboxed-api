@@ -147,6 +147,18 @@ struct DataMemberAnnotations {
 struct RecordAnnotations {
   std::string name;
   std::vector<DataMemberAnnotations> member_annotations;
+
+  const DataMemberAnnotations* FindMember(absl::string_view field_name) const {
+    if (field_name.empty()) {
+      return nullptr;
+    }
+    for (const auto& member : member_annotations) {
+      if (member.name == field_name) {
+        return &member;
+      }
+    }
+    return nullptr;
+  }
 };
 
 struct Annotations {
