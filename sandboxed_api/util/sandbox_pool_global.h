@@ -20,7 +20,8 @@
 #include <type_traits>
 #include <utility>
 
-#include "absl/base/const_init.h"
+#include "absl/base/no_destructor.h"
+#include "absl/base/thread_annotations.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -50,9 +51,20 @@ class GlobalSandboxPool {
       absl::Duration timeout = absl::InfiniteDuration());
 
  private:
+  // Owns the singleton pool and initialization mutex in `absl::NoDestructor`
+  // storage so they live for the duration of the process and `pool_` never
+  // dangles during static destruction or shutdown races.
+  struct State {
+    absl::Mutex mutex;
+    std::shared_ptr<SandboxPool<SandboxT>> shared_pool ABSL_GUARDED_BY(mutex);
+  };
+
+  static State& GetState() {
+    static absl::NoDestructor<State> state;
+    return *state;
+  }
+
   static inline std::atomic<SandboxPool<SandboxT>*> pool_{nullptr};
-  static inline std::shared_ptr<SandboxPool<SandboxT>> shared_pool_;
-  static inline absl::Mutex mutex_{absl::kConstInit};
 };
 
 // Safe drop-in replacement for sapi::state::SandboxInstance<SandboxT>()
@@ -67,7 +79,8 @@ template <typename SandboxT>
 absl::Status GlobalSandboxPool<SandboxT>::Init(
     SandboxPoolOptions options,
     typename SandboxPool<SandboxT>::Factory factory) {
-  absl::MutexLock lock(mutex_);
+  State& state = GetState();
+  absl::MutexLock lock(state.mutex);
   if (pool_.load(std::memory_order_acquire) != nullptr) {
     return absl::AlreadyExistsError(
         "Global SandboxPool already initialized for this type.");
@@ -75,8 +88,9 @@ absl::Status GlobalSandboxPool<SandboxT>::Init(
   ABSL_ASSIGN_OR_RETURN(auto pool, SandboxPool<SandboxT>::Create(
                                        std::move(options), std::move(factory)));
 
-  shared_pool_ = pool;
-  pool_.store(pool.get(), std::memory_order_release);
+  SandboxPool<SandboxT>* p = pool.get();
+  state.shared_pool = std::move(pool);
+  pool_.store(p, std::memory_order_release);
   return absl::OkStatus();
 }
 
@@ -93,14 +107,15 @@ absl::StatusOr<SandboxHandle<SandboxT>> GlobalSandboxPool<SandboxT>::Acquire(
     absl::Duration timeout) {
   auto* p = pool_.load(std::memory_order_acquire);
   if (p == nullptr) {
-    absl::MutexLock lock(mutex_);
+    State& state = GetState();
+    absl::MutexLock lock(state.mutex);
     p = pool_.load(std::memory_order_acquire);
     if (p == nullptr) {
       if constexpr (std::is_base_of_v<sapi::SandboxBase, SandboxT>) {
         ABSL_ASSIGN_OR_RETURN(
             auto pool, SandboxPool<SandboxT>::Create(SandboxPoolOptions()));
-        shared_pool_ = pool;
         p = pool.get();
+        state.shared_pool = std::move(pool);
         pool_.store(p, std::memory_order_release);
       } else {
         return absl::FailedPreconditionError(

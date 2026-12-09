@@ -222,7 +222,8 @@ target_link_libraries(sapi_util_sandbox_pool
           absl::time
           sapi::base
           sapi::thread
-  PUBLIC sapi::sandbox_pool_options
+  PUBLIC absl::no_destructor
+         sapi::sandbox_pool_options
 )
 
 if(BUILD_TESTING AND SAPI_BUILD_TESTING)

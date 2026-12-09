@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -52,7 +53,49 @@ using ::absl_testing::IsOk;
 using ::absl_testing::IsOkAndHolds;
 using ::absl_testing::StatusIs;
 using ::testing::Eq;
+using ::testing::ExitedWithCode;
 using ::testing::Ge;
+
+// Static-destruction hook with early init priority so its destructor runs after
+// default-priority static destructors (LIFO order).
+struct StaticDestructionHook {
+  void (*callback)() = nullptr;
+  ~StaticDestructionHook() {
+    if (callback != nullptr) {
+      callback();
+    }
+  }
+};
+StaticDestructionHook g_shutdown_hook __attribute__((init_priority(101)));
+
+struct ShutdownTestSandbox {};
+
+TEST(SandboxPoolDeathTest, GlobalPoolSurvivesStaticDestruction) {
+  EXPECT_EXIT(
+      {
+        auto acquire_on_shutdown = []() {
+          CHECK_OK(state::GlobalSandboxPool<ShutdownTestSandbox>::Acquire(
+              absl::Seconds(1)));
+        };
+        // Runs after pre-main static destructors.
+        g_shutdown_hook.callback = acquire_on_shutdown;
+        // Registered before Init(), so it runs after any function-local static
+        // destructors created during Init().
+        CHECK_EQ(std::atexit(acquire_on_shutdown), 0);
+
+        SandboxPoolOptions options;
+        options.min_sandboxes = 1;
+        options.max_sandboxes = 1;
+        options.max_maintenance_threads = 0;
+        CHECK_OK(state::GlobalSandboxPool<ShutdownTestSandbox>::Init(
+            options,
+            []() -> absl::StatusOr<std::unique_ptr<ShutdownTestSandbox>> {
+              return std::make_unique<ShutdownTestSandbox>();
+            }));
+        std::exit(0);
+      },
+      ExitedWithCode(0), "");
+}
 
 // Polls `pred` until it holds or `timeout` elapses. Returns the final value of
 // `pred`. Used instead of a fixed sleep for state the pool reaches
