@@ -169,6 +169,13 @@ void EmitLibraryHeaders(const GeneratorOptions& options, std::string& out) {
   }
 }
 
+// Resolves the "$return" sentinel in context annotations to the generated
+// return-value variable name, passing all parameter names through unchanged.
+std::string ResolveContextName(absl::string_view context) {
+  return context == "$return" ? "sapi_ret_arg.GetValue()"
+                              : std::string(context);
+}
+
 // Consumes a leading C identifier from `s`, modifying `s` in place. Returns
 // true if an identifier was consumed.
 bool ConsumeIdentifier(absl::string_view& s) {

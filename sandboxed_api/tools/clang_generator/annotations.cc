@@ -21,6 +21,7 @@
 #include <variant>
 #include <vector>
 
+#include "absl/functional/overload.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
@@ -41,6 +42,7 @@
 #include "llvm/ADT/StringRef.h"
 #include "llvm/Support/Casting.h"
 #include "sandboxed_api/tools/clang_generator/ast_utils.h"
+
 namespace sapi {
 
 const clang::FunctionProtoType* GetCallbackTypedefProto(
@@ -144,43 +146,194 @@ bool HasSandboxAnnotations(const clang::TypedefNameDecl& decl) {
 absl::StatusOr<std::vector<SandboxAnnotation>> GetSandboxAnnotations(
     const clang::Decl* decl) {
   std::vector<SandboxAnnotation> annotations;
+  const auto* named_decl = llvm::dyn_cast<clang::NamedDecl>(decl);
+  const std::string decl_name =
+      named_decl != nullptr ? named_decl->getNameAsString() : "<unnamed>";
+
   for (const auto& attr : decl->attrs()) {
     const auto* ann_attr = llvm::dyn_cast<clang::AnnotateAttr>(attr);
-    if (!ann_attr || ann_attr->getAnnotation() != "sandbox") {
-      continue;
-    }
-    if (ann_attr->args_size() == 0) {
+    if (!ann_attr || ann_attr->getAnnotation() != "sandbox" ||
+        ann_attr->args_size() == 0) {
       continue;
     }
     SandboxAnnotation annotation;
     std::optional<std::string> arg_str =
         ann_attr->args_begin()[0]->tryEvaluateString(decl->getASTContext());
-    if (!arg_str) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "arg $0: invalid sandbox annotation",
-          clang::dyn_cast<clang::NamedDecl>(decl)->getNameAsString()));
+    if (!arg_str.has_value()) {
+      return absl::InvalidArgumentError(
+          absl::Substitute("arg $0: invalid sandbox annotation", decl_name));
     }
-    annotation.name = *arg_str;
+    annotation.name = *std::move(arg_str);
 
     for (size_t i = 1; i < ann_attr->args_size(); ++i) {
       arg_str =
           ann_attr->args_begin()[i]->tryEvaluateString(decl->getASTContext());
-      if (arg_str) {
-        annotation.args.push_back(*arg_str);
+      if (arg_str.has_value()) {
+        annotation.args.push_back(*std::move(arg_str));
       }
     }
-    annotations.push_back(annotation);
+    annotations.push_back(std::move(annotation));
   }
   return annotations;
 }
 
 namespace {
 
+// Returns `decl`'s return type, preferring a redeclaration whose return type
+// spells out a callback `typedef` when the first declaration in the header
+// wrote a raw function pointer.
+clang::QualType GetDeclaredOrRedeclReturnType(const clang::FunctionDecl& decl) {
+  auto rank = [](clang::QualType type) {
+    const clang::TypedefNameDecl* cb_td = FindCallbackTypedef(type);
+    if (cb_td == nullptr) {
+      return 0;
+    }
+    return HasSandboxAnnotations(*cb_td) ? 2 : 1;
+  };
+  clang::QualType return_type = decl.getReturnType();
+  int best_rank = rank(return_type);
+  if (best_rank < 2) {
+    for (const clang::FunctionDecl* redecl : decl.redecls()) {
+      const int cand_rank = rank(redecl->getReturnType());
+      if (cand_rank > best_rank) {
+        return_type = redecl->getReturnType();
+        best_rank = cand_rank;
+        if (best_rank == 2) {
+          break;
+        }
+      }
+    }
+  }
+  return return_type;
+}
+
 std::string StripQuotes(absl::string_view str) {
   if (str.size() >= 2 && str.front() == '"' && str.back() == '"') {
     return std::string(str.substr(1, str.size() - 2));
   }
   return std::string(str);
+}
+
+absl::Status SetSizeType(ArraySizedByType& dst,
+                         absl::string_view other_annotation,
+                         ArraySizedByType value) {
+  if (!std::holds_alternative<std::monostate>(dst)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Cannot be sized by multiple types: ", other_annotation, " and other"));
+  }
+  dst = std::move(value);
+  return absl::OkStatus();
+}
+
+absl::Status SetLifetime(PointerLifetime& dst,
+                         absl::string_view other_annotation,
+                         PointerLifetime value) {
+  if (!std::holds_alternative<std::monostate>(dst)) {
+    return absl::InvalidArgumentError(absl::StrCat(
+        "Cannot have multiple lifetime annotations: ", other_annotation,
+        " and other"));
+  }
+  dst = std::move(value);
+  return absl::OkStatus();
+}
+
+absl::Status SetPointerDir(std::optional<PointerDir>& dst,
+                           absl::string_view site_label, absl::string_view name,
+                           absl::string_view ann_name, PointerDir dir) {
+  if (dst.has_value()) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0 $1: cannot have multiple pointer direction annotations ($2)",
+        site_label, name, ann_name));
+  }
+  dst = dir;
+  return absl::OkStatus();
+}
+
+absl::Status CheckZeroArgs(absl::string_view error_prefix,
+                           absl::string_view name,
+                           const SandboxAnnotation& ann) {
+  if (!ann.args.empty()) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0 $1: invalid sandbox annotation $2", error_prefix, name, ann.name));
+  }
+  return absl::OkStatus();
+}
+
+// Parses any sizing annotation (`elem_sized_by`, `byte_sized_by`,
+// `*_sized_by_outparam`, `null_terminated`, `sized_by_binding`,
+// `elem_sized_by_binding`) into `size_type`. Sets `matched = true` when
+// `ann.name` is a sizing annotation supported at this site.
+absl::Status TryParseSizeAnnotation(absl::string_view site_label,
+                                    absl::string_view error_prefix,
+                                    absl::string_view name,
+                                    const SandboxAnnotation& ann,
+                                    bool allow_outparam, bool& matched,
+                                    ArraySizedByType& size_type) {
+  matched = true;
+  if (ann.name == "elem_sized_by") {
+    if (ann.args.size() != 1) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1: `elem_sized_by` annotation requires one argument", site_label,
+          name));
+    }
+    return SetSizeType(size_type, "elem_sized_by", ElemSizedBy{ann.args[0]});
+  }
+  if (ann.name == "byte_sized_by") {
+    if (ann.args.size() != 1) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1: `byte_sized_by` annotation requires one argument", site_label,
+          name));
+    }
+    return SetSizeType(size_type, "byte_sized_by", ByteSizedBy{ann.args[0]});
+  }
+  if (allow_outparam && ann.name == "elem_sized_by_outparam") {
+    if (ann.args.size() != 2) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1: `elem_sized_by_outparam` annotation requires two arguments",
+          site_label, name));
+    }
+    return SetSizeType(
+        size_type, "elem_sized_by_outparam",
+        ElemSizedBy{ann.args[0], SizedByOutparamData{ann.args[1]}});
+  }
+  if (allow_outparam && ann.name == "byte_sized_by_outparam") {
+    if (ann.args.size() != 2) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1: `byte_sized_by_outparam` annotation requires two arguments",
+          site_label, name));
+    }
+    return SetSizeType(
+        size_type, "byte_sized_by_outparam",
+        ByteSizedBy{ann.args[0], SizedByOutparamData{ann.args[1]}});
+  }
+  if (ann.name == "null_terminated") {
+    ABSL_RETURN_IF_ERROR(CheckZeroArgs(error_prefix, name, ann));
+    return SetSizeType(size_type, "null_terminated", NullTerminated{});
+  }
+  if (ann.name == "sized_by_binding") {
+    if (ann.args.size() != 2) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1: `sized_by_binding` annotation requires two arguments",
+          site_label, name));
+    }
+    return SetSizeType(
+        size_type, "sized_by_binding",
+        SizedByBinding{StripQuotes(ann.args[0]), StripQuotes(ann.args[1]),
+                       /*is_elem_sized=*/false});
+  }
+  if (ann.name == "elem_sized_by_binding") {
+    if (ann.args.size() != 2) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1: `elem_sized_by_binding` annotation requires two arguments",
+          site_label, name));
+    }
+    return SetSizeType(
+        size_type, "elem_sized_by_binding",
+        SizedByBinding{StripQuotes(ann.args[0]), StripQuotes(ann.args[1]),
+                       /*is_elem_sized=*/true});
+  }
+  matched = false;
+  return absl::OkStatus();
 }
 
 // Identifies the declaration kind where an annotation is attached.
@@ -229,21 +382,31 @@ std::optional<absl::string_view> FindUnsupportedCallbackAnnotation(
   if (annotations.uninitialized) {
     return "uninitialized";
   }
-  if (std::holds_alternative<OuterCallLifetime>(annotations.lifetime)) {
-    return "lifetime_outer_call";
-  }
-  if (std::holds_alternative<SandboxGlobalLifetime>(annotations.lifetime)) {
-    return "lifetime_sandbox_global";
-  }
-  if (std::holds_alternative<MallocLifetime>(annotations.lifetime)) {
-    return "lifetime_malloc";
-  }
-  if (std::holds_alternative<AliasHostPtrLifetime>(annotations.lifetime)) {
-    return "alias_ptr";
-  }
-  if (std::holds_alternative<AliasCallbackReturnLifetime>(
-          annotations.lifetime)) {
-    return "alias_callback_return";
+  if (auto bad_lifetime = std::visit(
+          absl::Overload{
+              [](const std::monostate&) -> std::optional<absl::string_view> {
+                return std::nullopt;
+              },
+              [](const OuterCallLifetime&) -> std::optional<absl::string_view> {
+                return "lifetime_outer_call";
+              },
+              [](const SandboxGlobalLifetime&)
+                  -> std::optional<absl::string_view> {
+                return "lifetime_sandbox_global";
+              },
+              [](const MallocLifetime&) -> std::optional<absl::string_view> {
+                return "lifetime_malloc";
+              },
+              [](const AliasHostPtrLifetime&)
+                  -> std::optional<absl::string_view> { return "alias_ptr"; },
+              [](const AliasCallbackReturnLifetime&)
+                  -> std::optional<absl::string_view> {
+                return "alias_callback_return";
+              },
+          },
+          annotations.lifetime);
+      bad_lifetime.has_value()) {
+    return bad_lifetime;
   }
   if (!annotations.context_bound.bind_data.empty()) {
     return "bind_data";
@@ -472,18 +635,6 @@ absl::Status CheckParsedAnnotations(absl::string_view name,
   return CheckReturnBufferAnnotations(name, annotations, site, type);
 }
 
-absl::Status SetPointerDir(std::optional<PointerDir>& dst,
-                           absl::string_view site_label, absl::string_view name,
-                           absl::string_view ann_name, PointerDir dir) {
-  if (dst.has_value()) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "$0 $1: cannot have multiple pointer direction annotations ($2)",
-        site_label, name, ann_name));
-  }
-  dst = dir;
-  return absl::OkStatus();
-}
-
 absl::Status ParseStructSyncAccessPathAnnotations(
     const std::vector<std::string>& annotation_args, Annotations& annotations) {
   if (annotation_args.empty()) {
@@ -509,7 +660,6 @@ absl::Status ParseStructSyncAccessPathAnnotations(
           "struct_sync access path group must start with '{'");
     }
     bool group_ends = false;
-    // Check if it's a single item group, like "{s->field}".
     if (item.back() == '}') {
       group_ends = true;
       item.pop_back();
@@ -555,12 +705,8 @@ absl::Status ParseStructSyncAccessPathAnnotations(
             SetPointerDir(parsed_dir, "struct_sync access path",
                           sync.access_path, annotation, PointerDir::kInOut));
       } else if (annotation == "lifetime_malloc") {
-        if (!std::holds_alternative<std::monostate>(sync.lifetime)) {
-          return absl::InvalidArgumentError(
-              "Cannot have multiple lifetime annotations: lifetime_malloc and "
-              "other");
-        }
-        sync.lifetime = MallocLifetime{};
+        ABSL_RETURN_IF_ERROR(
+            SetLifetime(sync.lifetime, "lifetime_malloc", MallocLifetime{}));
       } else if (absl::StartsWith(annotation, "retain_and_bind(")) {
         absl::string_view annotation_view = annotation;
         if (!absl::ConsumePrefix(&annotation_view, "retain_and_bind(") ||
@@ -579,7 +725,7 @@ absl::Status ParseStructSyncAccessPathAnnotations(
           }
         }
         sync.context_bound.retain_and_bind =
-            RetainAndBind{context, binding_name};
+            RetainAndBind{std::move(context), std::move(binding_name)};
       } else {
         return absl::InvalidArgumentError(
             absl::Substitute("struct_sync access path attribute $0 is not "
@@ -617,81 +763,49 @@ absl::StatusOr<Annotations> ParseReturnDeclAnnotations(
   bool implies_out = false;
 
   for (const auto& ann : parsed_annotations) {
-    size_t expected_args = 0;
+    bool size_matched = false;
+    ABSL_RETURN_IF_ERROR(TryParseSizeAnnotation(
+        "function return", "function return", name, ann,
+        /*allow_outparam=*/false, size_matched, annotations.size_type));
+    if (size_matched) {
+      continue;
+    }
 
-    // We can only have either opaque pointers, or out pointers as return
-    // values. I.e. either the returned pointer is just a sandbox-internal
-    // opaque handle, or it is a pointer to some sandbox structure that needs
-    // copying back to the host.
     if (ann.name == "sandbox_opaque_ptr") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("function return", name, ann));
       ABSL_RETURN_IF_ERROR(SetPointerDir(explicit_ptr_dir, "function return",
                                          name, ann.name,
                                          PointerDir::kSandboxOpaque));
     } else if (ann.name == "out_ptr") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("function return", name, ann));
       ABSL_RETURN_IF_ERROR(SetPointerDir(explicit_ptr_dir, "function return",
                                          name, ann.name, PointerDir::kOut));
     } else if (ann.name == "sandboxee_thunk" || ann.name == "host_thunk") {
-      // Ignore these here, they are handled in AddFunction.
-      expected_args = 1;  // (func_name)
-    } else if (ann.name == "elem_sized_by") {
+      // Handled in SandboxedLibraryEmitter::AddFunction.
       if (ann.args.size() != 1) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("function return $0: `elem_sized_by` annotation "
-                             "requires one argument",
-                             name));
+        return absl::InvalidArgumentError(absl::Substitute(
+            "function return $0: invalid sandbox annotation $1", name,
+            ann.name));
       }
-      expected_args = 1;
-      absl::Status status = annotations.SetElemSizedBy(ann.args[0]);
-      ABSL_RETURN_IF_ERROR(status);
-    } else if (ann.name == "byte_sized_by") {
-      if (ann.args.size() != 1) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("function return $0: `byte_sized_by` annotation "
-                             "requires one argument",
-                             name));
-      }
-      expected_args = 1;
-      absl::Status status = annotations.SetByteSizedBy(ann.args[0]);
-      ABSL_RETURN_IF_ERROR(status);
-    } else if (ann.name == "null_terminated") {
-      ABSL_RETURN_IF_ERROR(annotations.SetNullTerminated());
-    } else if (ann.name == "sized_by_binding") {
-      if (ann.args.size() != 2) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("function return $0: `sized_by_binding` "
-                             "annotation requires two arguments",
-                             name));
-      }
-      expected_args = 2;
-      absl::Status status = annotations.SetSizedByBinding(
-          StripQuotes(ann.args[0]), StripQuotes(ann.args[1]));
-      ABSL_RETURN_IF_ERROR(status);
-    } else if (ann.name == "elem_sized_by_binding") {
-      if (ann.args.size() != 2) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("function return $0: `elem_sized_by_binding` "
-                             "annotation requires two arguments",
-                             name));
-      }
-      expected_args = 2;
-      absl::Status status = annotations.SetElemSizedByBinding(
-          StripQuotes(ann.args[0]), StripQuotes(ann.args[1]));
-      ABSL_RETURN_IF_ERROR(status);
     } else if (ann.name == "lifetime_sandbox_global") {
-      ABSL_RETURN_IF_ERROR(annotations.SetSandboxGlobalLifetime());
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("function return", name, ann));
+      ABSL_RETURN_IF_ERROR(SetLifetime(annotations.lifetime,
+                                       "lifetime_sandbox_global",
+                                       SandboxGlobalLifetime{}));
     } else if (ann.name == "lifetime_malloc") {
-      ABSL_RETURN_IF_ERROR(annotations.SetMallocLifetime());
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("function return", name, ann));
+      ABSL_RETURN_IF_ERROR(SetLifetime(annotations.lifetime, "lifetime_malloc",
+                                       MallocLifetime{}));
       implies_out = true;
     } else if (ann.name == "alias_ptr") {
-      expected_args = 1;
       if (ann.args.size() != 1) {
         return absl::InvalidArgumentError(absl::Substitute(
             "function return $0: alias_ptr requires a parameter name", name));
       }
-      ABSL_RETURN_IF_ERROR(annotations.SetAliasHostPtrLifetime(ann.args[0]));
+      ABSL_RETURN_IF_ERROR(SetLifetime(annotations.lifetime, "alias_ptr",
+                                       AliasHostPtrLifetime{ann.args[0]}));
       implies_out = true;
     } else if (ann.name == "alias_callback_return") {
-      expected_args = 1;
       if (ann.args.size() != 1) {
         return absl::InvalidArgumentError(
             absl::Substitute("function return $0: alias_callback_return "
@@ -699,14 +813,15 @@ absl::StatusOr<Annotations> ParseReturnDeclAnnotations(
                              name));
       }
       ABSL_RETURN_IF_ERROR(
-          annotations.SetAliasCallbackReturnLifetime(ann.args[0]));
+          SetLifetime(annotations.lifetime, "alias_callback_return",
+                      AliasCallbackReturnLifetime{ann.args[0]}));
       implies_out = true;
     } else if (ann.name == "lifetime_outer_call") {
-      // Only meaningful on a callback typedef, where the declared entity is
-      // what the callback returns. `CheckParsedAnnotations` rejects it on a
-      // plain function declaration.
-      ABSL_RETURN_IF_ERROR(annotations.SetOuterCallLifetime());
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("function return", name, ann));
+      ABSL_RETURN_IF_ERROR(SetLifetime(
+          annotations.lifetime, "lifetime_outer_call", OuterCallLifetime{}));
     } else if (ann.name == "callback_idempotent") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("function return", name, ann));
       annotations.callback_idempotent = true;
     } else if (ann.name == "bind_data") {
       if (ann.args.size() != 4) {
@@ -715,7 +830,6 @@ absl::StatusOr<Annotations> ParseReturnDeclAnnotations(
                              "requires four arguments",
                              name));
       }
-      // For now, we only support size_t typed primitives.
       if (StripQuotes(ann.args[1]) != "size_t") {
         return absl::InvalidArgumentError(
             absl::Substitute("function return $0: `bind_data` annotation only "
@@ -725,7 +839,6 @@ absl::StatusOr<Annotations> ParseReturnDeclAnnotations(
       annotations.context_bound.bind_data.push_back(
           BindData{StripQuotes(ann.args[0]), StripQuotes(ann.args[1]),
                    StripQuotes(ann.args[2]), StripQuotes(ann.args[3])});
-      expected_args = 4;
     } else if (ann.name == "copy_from_and_bind_out_ptr") {
       if (ann.args.size() != 2) {
         return absl::InvalidArgumentError(
@@ -733,7 +846,6 @@ absl::StatusOr<Annotations> ParseReturnDeclAnnotations(
                              "annotation requires two arguments",
                              name));
       }
-      expected_args = 2;
       implies_out = true;
       annotations.context_bound.copy_from_and_bind = CopyFromAndBindOutPtr{
           StripQuotes(ann.args[0]), StripQuotes(ann.args[1])};
@@ -745,16 +857,11 @@ absl::StatusOr<Annotations> ParseReturnDeclAnnotations(
                              name));
       }
       annotations.uninitialized = true;
-      expected_args = 0;
     } else {
       return absl::InvalidArgumentError(
           absl::Substitute("function return $0: $1 annotation is not supported "
                            "for function declarations",
                            name, ann.name));
-    }
-    if (ann.args.size() != expected_args) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "function return $0: invalid sandbox annotation $1", name, ann.name));
     }
   }
   // Validate direction conflicts independent of attribute declaration order.
@@ -789,136 +896,58 @@ absl::StatusOr<Annotations> ParseReturnDeclAnnotations(
   return annotations;
 }
 
-int ReturnCallbackTypedefRank(clang::QualType type) {
-  const clang::TypedefNameDecl* cb_td = FindCallbackTypedef(type);
-  if (cb_td == nullptr) {
-    return 0;
-  }
-  return HasSandboxAnnotations(*cb_td) ? 2 : 1;
-}
-
-}  // namespace
-
-absl::StatusOr<Annotations> ParseAnnotations(
-    absl::string_view name, const clang::FunctionDecl* funcDecl) {
-  clang::QualType return_type = funcDecl->getReturnType();
-  int best_rank = ReturnCallbackTypedefRank(return_type);
-  if (best_rank < 2) {
-    for (const clang::FunctionDecl* redecl : funcDecl->redecls()) {
-      const int cand_rank = ReturnCallbackTypedefRank(redecl->getReturnType());
-      if (cand_rank > best_rank) {
-        return_type = redecl->getReturnType();
-        best_rank = cand_rank;
-        if (best_rank == 2) {
-          break;
-        }
-      }
-    }
-  }
-  return ParseReturnDeclAnnotations(name, funcDecl, return_type,
-                                    AnnotationSite::kFunctionReturn);
-}
-
-namespace {
-
 absl::StatusOr<Annotations> ParseParamOrPointeeAnnotations(
     absl::string_view name, const clang::Decl* decl, clang::QualType type) {
   Annotations annotations;
-  // TODO(dvyukov): add more error checking with good error messages
-  // (duplicate/conflicting/inapplicable annotations, non-existent arg names,
-  // etc).
   ABSL_ASSIGN_OR_RETURN(auto parsed_annotations, GetSandboxAnnotations(decl));
 
   std::optional<PointerDir> explicit_ptr_dir;
   bool implies_out = false;
 
   for (const auto& ann : parsed_annotations) {
-    size_t expected_args = 0;
+    bool size_matched = false;
+    ABSL_RETURN_IF_ERROR(TryParseSizeAnnotation(
+        "param", "arg", name, ann,
+        /*allow_outparam=*/true, size_matched, annotations.size_type));
+    if (size_matched) {
+      continue;
+    }
+
     if (ann.name == "in_ptr") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
       ABSL_RETURN_IF_ERROR(SetPointerDir(explicit_ptr_dir, "param", name,
                                          ann.name, PointerDir::kIn));
     } else if (ann.name == "out_ptr") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
       ABSL_RETURN_IF_ERROR(SetPointerDir(explicit_ptr_dir, "param", name,
                                          ann.name, PointerDir::kOut));
     } else if (ann.name == "inout_ptr") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
       ABSL_RETURN_IF_ERROR(SetPointerDir(explicit_ptr_dir, "param", name,
                                          ann.name, PointerDir::kInOut));
     } else if (ann.name == "sandbox_opaque_ptr") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
       ABSL_RETURN_IF_ERROR(SetPointerDir(explicit_ptr_dir, "param", name,
                                          ann.name, PointerDir::kSandboxOpaque));
     } else if (ann.name == "host_opaque_ptr") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
       ABSL_RETURN_IF_ERROR(SetPointerDir(explicit_ptr_dir, "param", name,
                                          ann.name, PointerDir::kHostOpaque));
-    } else if (ann.name == "elem_sized_by") {
-      if (ann.args.size() != 1) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("param $0: `elem_sized_by` annotation requires "
-                             "one argument",
-                             name));
-      }
-      expected_args = 1;
-      ABSL_RETURN_IF_ERROR(annotations.SetElemSizedBy(ann.args[0]));
-    } else if (ann.name == "byte_sized_by") {
-      if (ann.args.size() != 1) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("param $0: `byte_sized_by` annotation requires "
-                             "one argument",
-                             name));
-      }
-      expected_args = 1;
-      ABSL_RETURN_IF_ERROR(annotations.SetByteSizedBy(ann.args[0]));
-    } else if (ann.name == "elem_sized_by_outparam") {
-      if (ann.args.size() != 2) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("param $0: `elem_sized_by_outparam` annotation "
-                             "requires two arguments",
-                             name));
-      }
-      expected_args = 2;
-      ABSL_RETURN_IF_ERROR(
-          annotations.SetElemSizedByOutparam(ann.args[0], ann.args[1]));
-    } else if (ann.name == "byte_sized_by_outparam") {
-      if (ann.args.size() != 2) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("param $0: `byte_sized_by_outparam` annotation "
-                             "requires two arguments",
-                             name));
-      }
-      expected_args = 2;
-      ABSL_RETURN_IF_ERROR(
-          annotations.SetByteSizedByOutparam(ann.args[0], ann.args[1]));
-    } else if (ann.name == "null_terminated") {
-      absl::Status status = annotations.SetNullTerminated();
-      ABSL_RETURN_IF_ERROR(status);
-    } else if (ann.name == "sized_by_binding") {
-      if (ann.args.size() != 2) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("param $0: `sized_by_binding` annotation "
-                             "requires two arguments",
-                             name));
-      }
-      expected_args = 2;
-      absl::Status status = annotations.SetSizedByBinding(
-          StripQuotes(ann.args[0]), StripQuotes(ann.args[1]));
-      ABSL_RETURN_IF_ERROR(status);
-    } else if (ann.name == "elem_sized_by_binding") {
-      if (ann.args.size() != 2) {
-        return absl::InvalidArgumentError(
-            absl::Substitute("param $0: `elem_sized_by_binding` annotation "
-                             "requires two arguments",
-                             name));
-      }
-      expected_args = 2;
-      absl::Status status = annotations.SetElemSizedByBinding(
-          StripQuotes(ann.args[0]), StripQuotes(ann.args[1]));
-      ABSL_RETURN_IF_ERROR(status);
     } else if (ann.name == "lifetime_sandbox_global") {
-      ABSL_RETURN_IF_ERROR(annotations.SetSandboxGlobalLifetime());
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
+      ABSL_RETURN_IF_ERROR(SetLifetime(annotations.lifetime,
+                                       "lifetime_sandbox_global",
+                                       SandboxGlobalLifetime{}));
     } else if (ann.name == "lifetime_malloc") {
-      ABSL_RETURN_IF_ERROR(annotations.SetMallocLifetime());
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
+      ABSL_RETURN_IF_ERROR(SetLifetime(annotations.lifetime, "lifetime_malloc",
+                                       MallocLifetime{}));
     } else if (ann.name == "lifetime_outer_call") {
-      ABSL_RETURN_IF_ERROR(annotations.SetOuterCallLifetime());
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
+      ABSL_RETURN_IF_ERROR(SetLifetime(
+          annotations.lifetime, "lifetime_outer_call", OuterCallLifetime{}));
     } else if (ann.name == "callback_idempotent") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
       annotations.callback_idempotent = true;
     } else if (ann.name == "copy_from_and_bind_out_ptr") {
       if (ann.args.size() != 2) {
@@ -927,7 +956,6 @@ absl::StatusOr<Annotations> ParseParamOrPointeeAnnotations(
                              "annotation requires two arguments",
                              name));
       }
-      expected_args = 2;
       implies_out = true;
       annotations.context_bound.copy_from_and_bind = CopyFromAndBindOutPtr{
           StripQuotes(ann.args[0]), StripQuotes(ann.args[1])};
@@ -938,26 +966,24 @@ absl::StatusOr<Annotations> ParseParamOrPointeeAnnotations(
                              "requires two arguments",
                              name));
       }
-      expected_args = 2;
       annotations.context_bound.retain_and_bind =
           RetainAndBind{StripQuotes(ann.args[0]), StripQuotes(ann.args[1])};
     } else if (ann.name == "clear_bindings") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
       annotations.context_bound.clear_bindings = true;
-      expected_args = 0;
     } else if (ann.name == "struct_sync") {
-      expected_args = ann.args.size();
       ABSL_RETURN_IF_ERROR(
           ParseStructSyncAccessPathAnnotations(ann.args, annotations));
     } else if (ann.name == "shallow_struct_sync") {
+      ABSL_RETURN_IF_ERROR(CheckZeroArgs("arg", name, ann));
       annotations.shallow_struct_sync = true;
-      expected_args = 0;
     } else if (ann.name == "alias_ptr") {
       if (ann.args.size() != 1) {
         return absl::InvalidArgumentError(absl::Substitute(
             "param $0: alias_ptr requires a parameter name", name));
       }
-      expected_args = 1;
-      ABSL_RETURN_IF_ERROR(annotations.SetAliasHostPtrLifetime(ann.args[0]));
+      ABSL_RETURN_IF_ERROR(SetLifetime(annotations.lifetime, "alias_ptr",
+                                       AliasHostPtrLifetime{ann.args[0]}));
     } else if (ann.name == "uninitialized") {
       if (!ann.args.empty()) {
         return absl::InvalidArgumentError(
@@ -966,12 +992,7 @@ absl::StatusOr<Annotations> ParseParamOrPointeeAnnotations(
                              name));
       }
       annotations.uninitialized = true;
-      expected_args = 0;
     } else {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "arg $0: invalid sandbox annotation $1", name, ann.name));
-    }
-    if (ann.args.size() != expected_args) {
       return absl::InvalidArgumentError(absl::Substitute(
           "arg $0: invalid sandbox annotation $1", name, ann.name));
     }
@@ -994,15 +1015,6 @@ absl::StatusOr<Annotations> ParseParamOrPointeeAnnotations(
       name, annotations, AnnotationSite::kParameter, type));
   return annotations;
 }
-
-}  // namespace
-
-absl::StatusOr<Annotations> ParseAnnotations(absl::string_view name,
-                                             const clang::ParmVarDecl* param) {
-  return ParseParamOrPointeeAnnotations(name, param, param->getType());
-}
-
-namespace {
 
 // Returns true if `shadow_type` and `real_type` are identical except that
 // references to `shadow_decl` in `shadow_type` correspond to `real_decl` in
@@ -1129,8 +1141,7 @@ absl::Status CheckNoAnnotatedAnonymousRecordFields(
 }
 
 // Check that the shadow record declaration with annotations matches a real
-// record declaration. This is a real record declaration has the same name,
-// but should be declared in a parent declaration context.
+// record declaration in a parent declaration context.
 absl::Status CheckShadowRecordMatchesRealRecord(
     const clang::RecordDecl& shadow_decl,
     RecordAnnotations& record_annotations) {
@@ -1140,7 +1151,6 @@ absl::Status CheckShadowRecordMatchesRealRecord(
   clang::DeclarationName dec_name(&id_info);
 
   const clang::RecordDecl* real_record = nullptr;
-  // Search parent declaration contexts for a matching record declaration.
   for (const clang::DeclContext* ctx = shadow_decl.getDeclContext();
        ctx != nullptr; ctx = ctx->getParent()) {
     auto lookup_result = ctx->lookup(dec_name);
@@ -1248,7 +1258,115 @@ absl::Status CheckShadowRecordMatchesRealRecord(
   return absl::OkStatus();
 }
 
+// Rejects call-site-specific annotations (`alias_ptr`, `alias_callback_return`,
+// and context-binding annotations) inside a callback typedef. Because a
+// callback typedef can be shared across multiple callback parameters, it may
+// only contain context-independent annotations.
+absl::Status CheckCallbackTypedefAnnotationsAreContextIndependent(
+    absl::string_view typedef_name, absl::string_view what,
+    const Annotations& annotations) {
+  std::optional<absl::string_view> offender = std::visit(
+      absl::Overload{
+          [](const std::monostate&) -> std::optional<absl::string_view> {
+            return std::nullopt;
+          },
+          [](const SandboxGlobalLifetime&) -> std::optional<absl::string_view> {
+            return std::nullopt;
+          },
+          [](const MallocLifetime&) -> std::optional<absl::string_view> {
+            return std::nullopt;
+          },
+          [](const OuterCallLifetime&) -> std::optional<absl::string_view> {
+            return std::nullopt;
+          },
+          [](const AliasHostPtrLifetime&) -> std::optional<absl::string_view> {
+            return "alias_ptr";
+          },
+          [](const AliasCallbackReturnLifetime&)
+              -> std::optional<absl::string_view> {
+            return "alias_callback_return";
+          },
+      },
+      annotations.lifetime);
+  if (!offender.has_value()) {
+    if (const auto* binding =
+            std::get_if<SizedByBinding>(&annotations.size_type)) {
+      // A size binding reads the size stored for a context object of one call.
+      offender =
+          binding->is_elem_sized ? "elem_sized_by_binding" : "sized_by_binding";
+    } else if (!annotations.context_bound.bind_data.empty()) {
+      offender = "bind_data";
+    } else if (annotations.context_bound.copy_from_and_bind.has_value()) {
+      offender = "copy_from_and_bind_out_ptr";
+    } else if (annotations.context_bound.retain_and_bind.has_value()) {
+      offender = "retain_and_bind";
+    } else if (annotations.context_bound.clear_bindings) {
+      offender = "clear_bindings";
+    }
+  }
+  if (!offender.has_value()) {
+    return absl::OkStatus();
+  }
+  return absl::InvalidArgumentError(absl::Substitute(
+      "callback typedef $0, $1: the $2 annotation describes one particular "
+      "call site, so it cannot be part of a typedef that several callbacks "
+      "share",
+      typedef_name, what, *offender));
+}
+
+absl::Status CheckCallbackTypedefReturnAnnotations(
+    absl::string_view typedef_name, clang::QualType return_type,
+    const Annotations& return_annotations) {
+  if (std::holds_alternative<SandboxGlobalLifetime>(
+          return_annotations.lifetime)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0: lifetime_sandbox_global is not supported on a callback typedef; "
+        "use lifetime_outer_call for a buffer the callback returns",
+        typedef_name));
+  }
+  if (std::holds_alternative<MallocLifetime>(return_annotations.lifetime)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0: lifetime_malloc is not supported on a callback typedef; "
+        "use lifetime_outer_call for a buffer the callback returns",
+        typedef_name));
+  }
+  if (return_annotations.ptr_dir.has_value()) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0: a pointer direction annotation is not supported on a callback "
+        "typedef; use lifetime_outer_call for a buffer the callback returns",
+        typedef_name));
+  }
+  if (!return_type->isPointerType() &&
+      !std::holds_alternative<std::monostate>(return_annotations.size_type)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0: size annotations on a callback typedef are only supported when "
+        "the callback returns a pointer",
+        typedef_name));
+  }
+  if (return_type->isPointerType() && !return_type->isFunctionPointerType() &&
+      !std::holds_alternative<OuterCallLifetime>(return_annotations.lifetime)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0: callback typedef returns a pointer, which requires "
+        "lifetime_outer_call to say how long the sandbox may borrow the "
+        "buffer",
+        typedef_name));
+  }
+  return absl::OkStatus();
+}
+
 }  // namespace
+
+absl::StatusOr<Annotations> ParseAnnotations(
+    absl::string_view name, const clang::FunctionDecl* func_decl) {
+  return ParseReturnDeclAnnotations(name, func_decl,
+                                    GetDeclaredOrRedeclReturnType(*func_decl),
+                                    AnnotationSite::kFunctionReturn);
+}
+
+absl::StatusOr<Annotations> ParseAnnotations(absl::string_view name,
+                                             const clang::ParmVarDecl* param) {
+  return ParseParamOrPointeeAnnotations(name, param, param->getType());
+}
 
 absl::StatusOr<RecordAnnotations> ParseRecordAnnotations(
     const clang::RecordDecl& decl) {
@@ -1440,86 +1558,6 @@ absl::StatusOr<RecordAnnotations> ParseRecordAnnotations(
   return record_annotations;
 }
 
-namespace {
-
-// Rejects call-site-specific annotations (`alias_ptr`, `alias_callback_return`,
-// and context-binding annotations) inside a callback typedef. Because a
-// callback typedef can be shared across multiple callback parameters, it may
-// only contain context-independent annotations.
-absl::Status CheckCallbackTypedefAnnotationsAreContextIndependent(
-    absl::string_view typedef_name, absl::string_view what,
-    const Annotations& annotations) {
-  absl::string_view offender;
-  if (std::holds_alternative<AliasHostPtrLifetime>(annotations.lifetime)) {
-    offender = "alias_ptr";
-  } else if (std::holds_alternative<AliasCallbackReturnLifetime>(
-                 annotations.lifetime)) {
-    offender = "alias_callback_return";
-  } else if (const auto* binding =
-                 std::get_if<SizedByBinding>(&annotations.size_type)) {
-    // A size binding reads the size stored for a context object of one call.
-    offender =
-        binding->is_elem_sized ? "elem_sized_by_binding" : "sized_by_binding";
-  } else if (!annotations.context_bound.bind_data.empty()) {
-    offender = "bind_data";
-  } else if (annotations.context_bound.copy_from_and_bind.has_value()) {
-    offender = "copy_from_and_bind_out_ptr";
-  } else if (annotations.context_bound.retain_and_bind.has_value()) {
-    offender = "retain_and_bind";
-  } else if (annotations.context_bound.clear_bindings) {
-    offender = "clear_bindings";
-  } else {
-    return absl::OkStatus();
-  }
-  return absl::InvalidArgumentError(absl::Substitute(
-      "callback typedef $0, $1: the $2 annotation describes one particular "
-      "call site, so it cannot be part of a typedef that several callbacks "
-      "share",
-      typedef_name, what, offender));
-}
-
-absl::Status CheckCallbackTypedefReturnAnnotations(
-    absl::string_view typedef_name, clang::QualType return_type,
-    const Annotations& return_annotations) {
-  if (std::holds_alternative<SandboxGlobalLifetime>(
-          return_annotations.lifetime)) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "$0: lifetime_sandbox_global is not supported on a callback typedef; "
-        "use lifetime_outer_call for a buffer the callback returns",
-        typedef_name));
-  }
-  if (std::holds_alternative<MallocLifetime>(return_annotations.lifetime)) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "$0: lifetime_malloc is not supported on a callback typedef; "
-        "use lifetime_outer_call for a buffer the callback returns",
-        typedef_name));
-  }
-  if (return_annotations.ptr_dir.has_value()) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "$0: a pointer direction annotation is not supported on a callback "
-        "typedef; use lifetime_outer_call for a buffer the callback returns",
-        typedef_name));
-  }
-  if (!return_type->isPointerType() &&
-      !std::holds_alternative<std::monostate>(return_annotations.size_type)) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "$0: size annotations on a callback typedef are only supported when "
-        "the callback returns a pointer",
-        typedef_name));
-  }
-  if (return_type->isPointerType() && !return_type->isFunctionPointerType() &&
-      !std::holds_alternative<OuterCallLifetime>(return_annotations.lifetime)) {
-    return absl::InvalidArgumentError(absl::Substitute(
-        "$0: callback typedef returns a pointer, which requires "
-        "lifetime_outer_call to say how long the sandbox may borrow the "
-        "buffer",
-        typedef_name));
-  }
-  return absl::OkStatus();
-}
-
-}  // namespace
-
 absl::StatusOr<CallbackTypedef> ParseCallbackTypedef(
     const clang::TypedefNameDecl& decl) {
   llvm::StringRef typedef_name = decl.getName();
@@ -1618,13 +1656,6 @@ absl::StatusOr<PointeeContract> ParsePointeeContract(
     contract.annotations.pointee_contract = inner_td->getNameAsString();
   }
   return contract;
-}
-
-std::string ResolveContextName(absl::string_view context) {
-  if (context == "$return") {
-    return "sapi_ret_arg.GetValue()";
-  }
-  return std::string(context);
 }
 
 std::string NormalizeScopedIdentifierArg(absl::string_view raw) {

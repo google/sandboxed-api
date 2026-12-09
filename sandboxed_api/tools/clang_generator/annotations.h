@@ -20,10 +20,7 @@
 #include <variant>
 #include <vector>
 
-#include "absl/status/status.h"
-#include "absl/status/status_macros.h"
 #include "absl/status/statusor.h"
-#include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "clang/AST/Decl.h"
 #include "clang/AST/DeclBase.h"
@@ -159,93 +156,7 @@ struct Annotations {
   bool uninitialized = false;
   bool shallow_struct_sync = false;
   std::vector<StructSync> struct_sync;
-
   ContextBoundAnnotations context_bound;
-
-  absl::Status CheckSizeNotSet(absl::string_view other_annotation) const {
-    if (std::holds_alternative<std::monostate>(size_type)) {
-      return absl::OkStatus();
-    }
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Cannot be sized by multiple types: ", other_annotation, " and other"));
-  }
-  absl::Status SetElemSizedBy(absl::string_view expr) {
-    ABSL_RETURN_IF_ERROR(CheckSizeNotSet("elem_sized_by"));
-    size_type = ElemSizedBy{std::string(expr)};
-    return absl::OkStatus();
-  }
-  absl::Status SetElemSizedByOutparam(absl::string_view size_expr,
-                                      absl::string_view capacity_expr) {
-    ABSL_RETURN_IF_ERROR(CheckSizeNotSet("elem_sized_by_outparam"));
-    size_type = ElemSizedBy{std::string(size_expr),
-                            SizedByOutparamData{std::string(capacity_expr)}};
-    return absl::OkStatus();
-  }
-  absl::Status SetByteSizedBy(absl::string_view expr) {
-    ABSL_RETURN_IF_ERROR(CheckSizeNotSet("byte_sized_by"));
-    size_type = ByteSizedBy{std::string(expr)};
-    return absl::OkStatus();
-  }
-  absl::Status SetByteSizedByOutparam(absl::string_view size_expr,
-                                      absl::string_view capacity_expr) {
-    ABSL_RETURN_IF_ERROR(CheckSizeNotSet("byte_sized_by_outparam"));
-    size_type = ByteSizedBy{std::string(size_expr),
-                            SizedByOutparamData{std::string(capacity_expr)}};
-    return absl::OkStatus();
-  }
-  absl::Status SetNullTerminated() {
-    ABSL_RETURN_IF_ERROR(CheckSizeNotSet("null_terminated"));
-    size_type = NullTerminated{};
-    return absl::OkStatus();
-  }
-  absl::Status SetSizedByBinding(absl::string_view context,
-                                 absl::string_view binding_expr) {
-    ABSL_RETURN_IF_ERROR(CheckSizeNotSet("sized_by_binding"));
-    size_type = SizedByBinding{std::string(context), std::string(binding_expr),
-                               /*is_elem_sized=*/false};
-    return absl::OkStatus();
-  }
-  absl::Status SetElemSizedByBinding(absl::string_view context,
-                                     absl::string_view binding_expr) {
-    ABSL_RETURN_IF_ERROR(CheckSizeNotSet("elem_sized_by_binding"));
-    size_type = SizedByBinding{std::string(context), std::string(binding_expr),
-                               /*is_elem_sized=*/true};
-    return absl::OkStatus();
-  }
-
-  absl::Status CheckLifetimeNotSet(absl::string_view other_annotation) const {
-    if (std::holds_alternative<std::monostate>(lifetime)) {
-      return absl::OkStatus();
-    }
-    return absl::InvalidArgumentError(absl::StrCat(
-        "Cannot have multiple lifetime annotations: ", other_annotation,
-        " and other"));
-  }
-  absl::Status SetSandboxGlobalLifetime() {
-    ABSL_RETURN_IF_ERROR(CheckLifetimeNotSet("lifetime_sandbox_global"));
-    lifetime = SandboxGlobalLifetime{};
-    return absl::OkStatus();
-  }
-  absl::Status SetMallocLifetime() {
-    ABSL_RETURN_IF_ERROR(CheckLifetimeNotSet("lifetime_malloc"));
-    lifetime = MallocLifetime{};
-    return absl::OkStatus();
-  }
-  absl::Status SetAliasHostPtrLifetime(absl::string_view param_name) {
-    ABSL_RETURN_IF_ERROR(CheckLifetimeNotSet("alias_ptr"));
-    lifetime = AliasHostPtrLifetime{std::string(param_name)};
-    return absl::OkStatus();
-  }
-  absl::Status SetAliasCallbackReturnLifetime(absl::string_view param_name) {
-    ABSL_RETURN_IF_ERROR(CheckLifetimeNotSet("alias_callback_return"));
-    lifetime = AliasCallbackReturnLifetime{std::string(param_name)};
-    return absl::OkStatus();
-  }
-  absl::Status SetOuterCallLifetime() {
-    ABSL_RETURN_IF_ERROR(CheckLifetimeNotSet("lifetime_outer_call"));
-    lifetime = OuterCallLifetime{};
-    return absl::OkStatus();
-  }
   bool callback_idempotent = false;
   // Name of the pointee `typedef` contract referenced by a multi-level pointer
   // parameter or an outer pointee `typedef`.
@@ -336,7 +247,7 @@ absl::StatusOr<std::vector<SandboxAnnotation>> GetSandboxAnnotations(
 
 // Parses sandbox annotations for a function return value.
 absl::StatusOr<Annotations> ParseAnnotations(
-    absl::string_view name, const clang::FunctionDecl* funcDecl);
+    absl::string_view name, const clang::FunctionDecl* func_decl);
 
 // Parses sandbox annotations for a function parameter.
 absl::StatusOr<Annotations> ParseAnnotations(absl::string_view name,
@@ -353,8 +264,6 @@ absl::StatusOr<CallbackTypedef> ParseCallbackTypedef(
 // Parses a pointee contract from an annotated pointer `typedef` declaration.
 absl::StatusOr<PointeeContract> ParsePointeeContract(
     const clang::TypedefNameDecl& decl);
-
-std::string ResolveContextName(absl::string_view context);
 
 // Strips surrounding ASCII whitespace and an optional leading `::` scope
 // qualifier from a thunk target identifier argument.
