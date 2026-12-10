@@ -106,7 +106,7 @@ class Proto : public Var {
   }
 
   absl::Status Free(RPCChannel* rpc_channel) override {
-    return absl::OkStatus();
+    return wrapped_var_.Free(rpc_channel);
   }
 
   absl::Status TransferToSandboxee(RPCChannel* rpc_channel) override {

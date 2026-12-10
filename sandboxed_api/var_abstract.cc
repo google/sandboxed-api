@@ -37,10 +37,11 @@ Var& Var::operator=(Var&& other) {
     swap(local_, other.local_);
     swap(remote_, other.remote_);
     swap(free_rpc_channel_, other.free_rpc_channel_);
-    swap(ptr_none_, other.ptr_none_);
-    swap(ptr_both_, other.ptr_both_);
-    swap(ptr_before_, other.ptr_before_);
-    swap(ptr_after_, other.ptr_after_);
+    swap(disable_shared_memory_, other.disable_shared_memory_);
+    // Do not swap cached Ptr objects: each Ptr only stores `(this, sync_type)`
+    // and dynamically queries its owning Var, so swapping would leave either
+    // instance pointing at the other (and resetting is unnecessary because
+    // neither object changes address).
   }
   return *this;
 }

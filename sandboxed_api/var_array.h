@@ -70,7 +70,6 @@ class Array : public Var {
       swap(nelem_, other.nelem_);
       swap(total_size_, other.total_size_);
       swap(buffer_owned_, other.buffer_owned_);
-      other.buffer_owned_ = false;  // If it was owned before, we own it now.
     }
     return *this;
   }

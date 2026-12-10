@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <string>
 #include <utility>
 #include <vector>
@@ -57,6 +58,7 @@
 #include "sandboxed_api/transaction.h"
 #include "sandboxed_api/util/fileops.h"
 #include "sandboxed_api/util/thread.h"
+#include "sandboxed_api/var_abstract.h"
 #include "sandboxed_api/var_array.h"
 #include "sandboxed_api/var_callback.h"
 #include "sandboxed_api/var_int.h"
@@ -85,6 +87,7 @@ using ::testing::ElementsAre;
 using ::testing::Eq;
 using ::testing::Gt;
 using ::testing::HasSubstr;
+using ::testing::IsNull;
 using ::testing::NotNull;
 
 // Functions that will be used during the benchmarks:
@@ -791,6 +794,89 @@ TEST_P(SandboxTest, InvalidBufferPointersRejected) {
   v::Array<uint8_t> unallocated_nonempty_arr(4);
   EXPECT_THAT(sandbox.TransferFromSandboxee(&unallocated_nonempty_arr),
               StatusIs(absl::StatusCode::kFailedPrecondition));
+}
+
+TEST(VarTest, MovePreservesPtrCacheOwner) {
+  auto expect_ptrs_owned_by = [](v::Var& var) {
+    EXPECT_THAT(var.PtrNone()->GetPointedVar(), Eq(&var));
+    EXPECT_THAT(var.PtrBoth()->GetPointedVar(), Eq(&var));
+    EXPECT_THAT(var.PtrBefore()->GetPointedVar(), Eq(&var));
+    EXPECT_THAT(var.PtrAfter()->GetPointedVar(), Eq(&var));
+  };
+
+  std::optional<v::LenVal> holder;
+  {
+    v::LenVal tmp("hello", 5);
+    expect_ptrs_owned_by(tmp);
+    holder.emplace(std::move(tmp));
+  }
+  expect_ptrs_owned_by(*holder);
+
+  v::LenVal moved(0);
+  expect_ptrs_owned_by(moved);
+  moved = std::move(*holder);
+  expect_ptrs_owned_by(moved);
+
+  // Reusing the moved-from instance must keep its Ptr caches bound to itself
+  // rather than pointing at `moved`.
+  *holder = v::LenVal("world", 5);
+  expect_ptrs_owned_by(*holder);
+}
+
+TEST(VarTest, ArrayMoveAssignmentTransfersOwnedBuffer) {
+  v::Array<int> dst(2);
+  dst[0] = 1;
+  {
+    v::Array<int> src(4);
+    src[0] = 42;
+    dst = std::move(src);
+  }
+  EXPECT_THAT(dst.GetNElem(), Eq(4));
+  EXPECT_THAT(dst[0], Eq(42));
+}
+
+TEST_P(SandboxTest, MovedLenValAndProtoPreserveDisableSharedMemory) {
+  StringopSandbox sandbox(GetDefaultConfig());
+  ASSERT_THAT(sandbox.Init(), IsOk());
+  StringopApi api(&sandbox);
+
+  // Move-construct a LenVal (delegating to Var::operator=(Var&&) with
+  // destination disable_shared_memory_ == false) so growing outputs triggering
+  // sandboxee realloc still keep data off shared memory.
+  std::optional<v::LenVal> moved;
+  {
+    v::LenVal tmp("hello", 5);
+    moved.emplace(std::move(tmp));
+  }
+  ASSERT_THAT(api.duplicate_string(moved->PtrBoth()), IsOkAndHolds(1));
+  EXPECT_THAT(absl::string_view(reinterpret_cast<const char*>(moved->GetData()),
+                                moved->GetDataSize()),
+              Eq("hellohello"));
+
+  // Exercise the same path via Proto<T>::FromMessage() move-construction.
+  stringop::StringDuplication dup;
+  dup.set_input("HelloWorld");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      v::Proto<stringop::StringDuplication> moved_proto,
+      v::Proto<stringop::StringDuplication>::FromMessage(dup));
+  ASSERT_THAT(api.pb_duplicate_string(moved_proto.PtrBoth()), IsOkAndHolds(1));
+  SAPI_ASSERT_OK_AND_ASSIGN(stringop::StringDuplication out_dup,
+                            moved_proto.GetMessage());
+  EXPECT_THAT(out_dup.output(), Eq("HelloWorldHelloWorld"));
+}
+
+TEST_P(SandboxTest, ProtoExplicitFreeClearsRemotePointer) {
+  StringopSandbox sandbox(GetDefaultConfig());
+  ASSERT_THAT(sandbox.Init(), IsOk());
+  stringop::StringReverse proto;
+  proto.set_input("Hello");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      v::Proto<stringop::StringReverse> sapi_proto,
+      v::Proto<stringop::StringReverse>::FromMessage(proto));
+  ASSERT_THAT(sandbox.Allocate(&sapi_proto, /*automatic_free=*/false), IsOk());
+  ASSERT_THAT(sapi_proto.GetRemote(), NotNull());
+  ASSERT_THAT(sandbox.Free(&sapi_proto), IsOk());
+  EXPECT_THAT(sapi_proto.GetRemote(), IsNull());
 }
 
 TEST_P(SandboxTest, MapFd) {
