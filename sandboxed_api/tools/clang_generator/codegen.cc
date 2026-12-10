@@ -4912,17 +4912,21 @@ absl::flat_hash_set<std::string> GatherHostIncludes(
     }
     if (func->return_value.has_value()) {
       if (const auto* ret_buf = func->return_value->As<ir::BufferParam>()) {
-        if (std::holds_alternative<ir::lifetime::Malloc>(ret_buf->lifetime)) {
+        // Same precedence as in `EmitHostSrc`: copy_from_and_bind_out_ptr
+        // takes precedence over the lifetime of the returned buffer.
+        if (ret_buf->context_bound.copy_from_and_bind.has_value()) {
+          if (std::holds_alternative<ir::bounds::NullTerminated>(
+                  ret_buf->bounds)) {
+            host_includes.insert("<cstdlib>");
+            host_includes.insert("<cstring>");
+            host_includes.insert("<vector>");
+          }
+        } else if (std::holds_alternative<ir::lifetime::Malloc>(
+                       ret_buf->lifetime)) {
           add_malloc_includes(ret_buf->bounds);
         } else if (std::holds_alternative<ir::lifetime::AliasHostPtr>(
                        ret_buf->lifetime)) {
           host_includes.insert("<cstdint>");
-        } else if (ret_buf->context_bound.copy_from_and_bind.has_value() &&
-                   std::holds_alternative<ir::bounds::NullTerminated>(
-                       ret_buf->bounds)) {
-          host_includes.insert("<cstdlib>");
-          host_includes.insert("<cstring>");
-          host_includes.insert("<vector>");
         }
       }
     }
@@ -5383,15 +5387,7 @@ absl::StatusOr<std::string> EmitHostSrc(
                     "sapi_ret_tmp.GetData()), sapi_ret_tmp.GetDataSize());\n");
               },
               [&](const ir::BufferParam& ret_buf) {
-                // An alias lifetime takes precedence over
-                // copy_from_and_bind_out_ptr.
-                const bool is_alias_lifetime =
-                    std::holds_alternative<ir::lifetime::AliasHostPtr>(
-                        ret_buf.lifetime) ||
-                    std::holds_alternative<ir::lifetime::AliasCallbackReturn>(
-                        ret_buf.lifetime);
-                if (!is_alias_lifetime &&
-                    ret_buf.context_bound.copy_from_and_bind.has_value()) {
+                if (ret_buf.context_bound.copy_from_and_bind.has_value()) {
                   absl::StrAppend(&out,
                                   EmitCopyFromAndBindOutPtrCode(
                                       *ret_buf.context_bound.copy_from_and_bind,

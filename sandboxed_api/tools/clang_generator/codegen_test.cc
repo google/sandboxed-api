@@ -2192,6 +2192,61 @@ TEST(EmitHostSrcTest,
           Not(HasSubstr("GlobalStringRegistry"))));
 }
 
+TEST(EmitHostSrcTest, CopyFromAndBindReturnTakesPrecedenceOverAliasLifetime) {
+  ir::TypeInfo char_type{.kind = ir::TypeKind::kScalar,
+                         .canonical_name = "const char",
+                         .is_const = true};
+  ir::TypeInfo ptr_type{
+      .kind = ir::TypeKind::kPointer,
+      .canonical_name = "const char *",
+      .pointee = std::make_shared<ir::TypeInfo>(char_type),
+  };
+  ir::TypeInfo void_type{.kind = ir::TypeKind::kVoid, .canonical_name = "void"};
+  ir::TypeInfo void_ptr_type{
+      .kind = ir::TypeKind::kPointer,
+      .canonical_name = "void *",
+      .pointee = std::make_shared<ir::TypeInfo>(void_type),
+  };
+  ir::BufferParam ret_buf{
+      .direction = PointerDir::kOut,
+      .bounds = ir::bounds::NullTerminated{},
+      .lifetime = ir::lifetime::AliasHostPtr{.host_param_name = "buf"},
+      .context_bound = ContextBoundAnnotations{
+          .copy_from_and_bind = CopyFromAndBindOutPtr{
+              .context = "ctx",
+              .binding_name = "label",
+          },
+      },
+  };
+
+  absl::StatusOr<std::string> src = HostSrc(ir::Function{
+      .name = "get_ctx_alias_label",
+      .return_value = ir::Parameter{
+          .name = "sapi_ret_arg",
+          .type = ptr_type,
+          .is_return_value = true,
+          .payload = std::move(ret_buf),
+      },
+      .parameters = {
+          ir::Parameter{
+              .name = "ctx",
+              .type = void_ptr_type,
+              .payload = ir::OpaquePointerParam{},
+          },
+      },
+  });
+  ASSERT_THAT(src, IsOk());
+  // The copy-from-and-bind code needs `<vector>`. `<cstdlib>` and `<cstring>`
+  // come with the common header.
+  EXPECT_THAT(
+      *src,
+      AllOf(
+          ContainsRegex(
+              R"(HostBufferFor\(\s*\*sandbox,\s*ctx,\s*"label",\s*sapi_sb_ptr,)"),
+          HasSubstr("#include <vector>"),
+          Not(HasSubstr("CHECK_EQ(reinterpret_cast<uintptr_t>(sapi_ret_arg"))));
+}
+
 TEST(EmitHostSrcTest,
      RetainedInOutBufferEvaluatesCapacityOnceAndClampsPostCallSync) {
   ir::Parameter data = BufferArg("data", ScalarType("int"), PointerDir::kInOut,

@@ -1211,6 +1211,20 @@ absl::Status ValidateParamAnnotations(
         name));
   }
 
+  // Alias lifetimes translate a sandbox pointer back to an existing host
+  // buffer without copying, whereas context-binding annotations copy or retain
+  // a sandbox buffer in a context registry. Reject contradictory combinations
+  // here instead of silently ignoring the alias lifetime during codegen.
+  if ((std::holds_alternative<AliasHostPtrLifetime>(ann.lifetime) ||
+       std::holds_alternative<AliasCallbackReturnLifetime>(ann.lifetime)) &&
+      (ann.context_bound.copy_from_and_bind.has_value() ||
+       ann.context_bound.retain_and_bind.has_value())) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "pointer argument $0: alias lifetime annotations cannot be combined "
+        "with context-binding annotations",
+        name));
+  }
+
   if (std::holds_alternative<MallocLifetime>(ann.lifetime)) {
     if (ann.ptr_dir != PointerDir::kOut) {
       return absl::InvalidArgumentError(absl::Substitute(
@@ -1792,17 +1806,23 @@ absl::Status ValidateBufferPointeeType(absl::string_view name,
                          name, copyability_reason));
   }
 
-  if (is_return_value &&
-      !(IsSupportedArithmeticType(type->getPointeeType()) ||
-        type->getPointeeType()->isEnumeralType()) &&
-      !std::holds_alternative<AliasHostPtrLifetime>(ann.lifetime) &&
-      !std::holds_alternative<AliasCallbackReturnLifetime>(ann.lifetime) &&
-      !(std::holds_alternative<MallocLifetime>(ann.lifetime) &&
-        is_supported_malloc_ptr(type))) {
-    const auto* fr = std::get_if<FunctionReturnSource>(&source);
-    if (fr == nullptr || !ann.context_bound.copy_from_and_bind.has_value() ||
-        !IsDeeplyTriviallyCopyableType(fr->decl->getASTContext(),
-                                       type->getPointeeType(), conv_ctx)) {
+  if (is_return_value && !(IsSupportedArithmeticType(type->getPointeeType()) ||
+                           type->getPointeeType()->isEnumeralType())) {
+    // Check `copy_from_and_bind` before lifetime bypasses so it always
+    // enforces deep trivial copyability, matching emitter precedence.
+    if (ann.context_bound.copy_from_and_bind.has_value()) {
+      const auto* fr = std::get_if<FunctionReturnSource>(&source);
+      if (fr == nullptr ||
+          !IsDeeplyTriviallyCopyableType(fr->decl->getASTContext(),
+                                         type->getPointeeType(), conv_ctx)) {
+        return absl::InvalidArgumentError(absl::Substitute(
+            "return pointer $0 has unsupported pointee type", name));
+      }
+    } else if (!std::holds_alternative<AliasHostPtrLifetime>(ann.lifetime) &&
+               !std::holds_alternative<AliasCallbackReturnLifetime>(
+                   ann.lifetime) &&
+               !(std::holds_alternative<MallocLifetime>(ann.lifetime) &&
+                 is_supported_malloc_ptr(type))) {
       return absl::InvalidArgumentError(absl::Substitute(
           "return pointer $0 has unsupported pointee type", name));
     }

@@ -2218,6 +2218,64 @@ TEST_F(
                          "type")));
 }
 
+TEST_F(IrConvertTest, CopyFromAndBindOutPtrRejectsAliasLifetimes) {
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    struct Ctx;
+    extern "C" [[clang::annotate("sandbox", "copy_from_and_bind_out_ptr",
+                                 "ctx", "b1")]]
+    [[clang::annotate("sandbox", "null_terminated")]]
+    [[clang::annotate("sandbox", "alias_ptr", "buf")]]
+    const char* get_aliased_str(
+        Ctx* ctx [[clang::annotate("sandbox", "sandbox_opaque_ptr")]],
+        const char* buf [[clang::annotate("sandbox", "in_ptr")]]
+            [[clang::annotate("sandbox", "null_terminated")]]);
+  )",
+                         "get_aliased_str"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("alias lifetime annotations cannot be combined with "
+                         "context-binding annotations")));
+
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    struct Ctx;
+    struct WithPtr {
+      int* ptr;
+    };
+    extern "C" [[clang::annotate("sandbox", "copy_from_and_bind_out_ptr",
+                                 "ctx", "b1")]]
+    [[clang::annotate("sandbox", "elem_sized_by", "1")]]
+    [[clang::annotate("sandbox", "alias_ptr", "in")]]
+    const WithPtr* get_aliased_with_ptr(
+        Ctx* ctx [[clang::annotate("sandbox", "sandbox_opaque_ptr")]],
+        const WithPtr* in [[clang::annotate("sandbox", "in_ptr")]]
+            [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+  )",
+                         "get_aliased_with_ptr"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("alias lifetime annotations cannot be combined with "
+                         "context-binding annotations")));
+
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    struct Ctx;
+    [[clang::annotate("sandbox", "lifetime_outer_call")]]
+    [[clang::annotate("sandbox", "byte_sized_by", "n")]]
+    typedef void* (*alloc_cb)(int n);
+    extern "C" [[clang::annotate("sandbox", "copy_from_and_bind_out_ptr",
+                                 "ctx", "b1")]]
+    [[clang::annotate("sandbox", "elem_sized_by", "1")]]
+    [[clang::annotate("sandbox", "alias_callback_return", "cb")]]
+    void* get_cb_alias(
+        Ctx* ctx [[clang::annotate("sandbox", "sandbox_opaque_ptr")]],
+        alloc_cb cb);
+  )",
+                         "get_cb_alias"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("alias lifetime annotations cannot be combined with "
+                         "context-binding annotations")));
+}
+
 TEST_F(IrConvertTest, ConvertsStructCallbackFieldNamingACallbackTypedef) {
   absl::flat_hash_map<std::string, RecordAnnotations> record_annotations;
   RecordAnnotations hooks_ann{.name = "Hooks"};
