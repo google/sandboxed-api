@@ -44,7 +44,10 @@ class ForkedProcess {
   void LaunchInit();
   void PrepareExecveArgs();
   void JoinInitialUserNamespace();
+  void SetSharedPidNamespace();
   void JoinSharedPidNamespace();
+  void ForkIntoSharedPidNamespace();
+  void ForkIntoSharedPidNamespaceWithRegularFork();
   void JoinMountNamespace();
   void JoinNetworkNamespace();
   void JoinIpcNamespace();

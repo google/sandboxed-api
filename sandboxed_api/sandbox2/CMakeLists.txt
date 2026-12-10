@@ -1545,12 +1545,14 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
   add_dependencies(sandbox2_landlock_test
     sandbox2::testcase_custom_fork
     sandbox2::testcase_namespace
+    sandbox2::testcase_pthreads
   )
   target_link_libraries(sandbox2_landlock_test PRIVATE
     absl::check
     absl::status
     absl::status_matchers
     absl::strings
+    absl::time
     sandbox2::allowlists_unrestricted_networking
     sandbox2::allowlists_write_executable
     sandbox2::comms

@@ -260,7 +260,7 @@ void Namespace::UnshareNestedUserNamespace(int proc_self_fd) {
 }
 
 void Namespace::EnforceLandlockIsolation(
-    int32_t clone_flags, const Mounts& mounts, uid_t uid, gid_t gid,
+    int32_t clone_flags, const Mounts& mounts, int proc_self_fd,
     SetupLatencyBreakdown& latency_breakdown, bool restrict_networking) {
   LatencyStopWatch latency_stop_watch;
   if (clone_flags & CLONE_NEWNET) {
@@ -270,9 +270,7 @@ void Namespace::EnforceLandlockIsolation(
         latency_stop_watch.LapTime());
   }
   if (clone_flags & CLONE_NEWUSER) {
-    FDCloser proc_self_fd(open("/proc/self", O_RDONLY | O_CLOEXEC));
-    SAPI_RAW_PCHECK(proc_self_fd.get() != -1, "opening /proc/self");
-    UnshareNestedUserNamespace(proc_self_fd.get());
+    UnshareNestedUserNamespace(proc_self_fd);
     latency_breakdown.SetLatency(
         SetupLatencyBreakdown::kNsInitNestedUserNamespace,
         latency_stop_watch.LapTime());

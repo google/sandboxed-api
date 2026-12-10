@@ -890,6 +890,7 @@ cc_test(
     data = [
         "//sandboxed_api/sandbox2/testcases:custom_fork",
         "//sandboxed_api/sandbox2/testcases:namespace",
+        "//sandboxed_api/sandbox2/testcases:pthreads",
     ],
     tags = [
         "requires-net:external",
@@ -911,6 +912,7 @@ cc_test(
         "@abseil-cpp//absl/status",
         "@abseil-cpp//absl/status:status_matchers",
         "@abseil-cpp//absl/strings",
+        "@abseil-cpp//absl/time",
         "@googletest//:gtest_main",
     ],
 )

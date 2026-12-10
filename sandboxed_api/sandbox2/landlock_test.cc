@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -38,6 +39,8 @@
 #include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "sandboxed_api/sandbox2/allowlists/enable_landlock.h"
 #include "sandboxed_api/sandbox2/allowlists/unrestricted_networking.h"
 #include "sandboxed_api/sandbox2/allowlists/write_executable.h"
@@ -264,6 +267,41 @@ TEST_F(LandlockTest, CustomForkserverWorks) {
   Result result_blocked = sandbox_blocked.AwaitResult();
   EXPECT_THAT(result_blocked.final_status(), Eq(Result::OK));
   EXPECT_THAT(result_blocked.reason_code(), Eq(1));
+}
+
+TEST_F(LandlockTest, CustomForkserverPthreadsWork) {
+  const std::string path = GetTestcaseBinPath("pthreads");
+  auto fork_executor =
+      std::make_unique<Executor>(path, std::vector<std::string>{path});
+  std::unique_ptr<ForkClient> fork_client = fork_executor->StartForkServer();
+  ASSERT_THAT(fork_client.get(), NotNull());
+
+  SAPI_ASSERT_OK_AND_ASSIGN(auto policy,
+                            CreateLandlockTestPolicy(path).TryBuild());
+  Sandbox2 sandbox(std::make_unique<Executor>(fork_client.get()),
+                   std::move(policy));
+  ASSERT_TRUE(sandbox.RunAsync());
+  const pid_t worker_pid = sandbox.pid();
+  ASSERT_GT(worker_pid, 0);
+  Result result = sandbox.AwaitResult();
+  EXPECT_THAT(result.final_status(), Eq(Result::OK));
+  EXPECT_THAT(result.reason_code(), Eq(0));
+
+  // Verify the worker is reaped without leaving a zombie while the custom
+  // fork server stays alive (covers cross-PID-namespace reparenting via
+  // PR_SET_CHILD_SUBREAPER + SA_NOCLDWAIT after regular fork()).
+  const std::string proc_cmdline =
+      absl::StrCat("/proc/", worker_pid, "/cmdline");
+  bool reaped = false;
+  for (int attempt = 0; attempt < 100; ++attempt) {
+    if (access(proc_cmdline.c_str(), F_OK) == -1) {
+      reaped = true;
+      break;
+    }
+    absl::SleepFor(absl::Milliseconds(10));
+  }
+  EXPECT_TRUE(reaped) << "Worker PID " << worker_pid
+                      << " was not reaped while custom fork server is alive";
 }
 
 TEST_F(LandlockTest, LandlockSignalScoping_BlocksSignalingForkserver) {

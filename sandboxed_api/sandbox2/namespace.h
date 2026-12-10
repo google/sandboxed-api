@@ -42,8 +42,7 @@ class Namespace final {
 
   // Enforces Landlock isolation for the given mounts.
   static void EnforceLandlockIsolation(int32_t clone_flags,
-                                       const Mounts& mounts, uid_t uid,
-                                       gid_t gid,
+                                       const Mounts& mounts, int proc_self_fd,
                                        SetupLatencyBreakdown& latency_breakdown,
                                        bool restrict_networking = true);
 

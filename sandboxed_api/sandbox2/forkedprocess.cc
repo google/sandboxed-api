@@ -18,10 +18,13 @@
 #include <linux/filter.h>
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
+#include <poll.h>
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
+#include <syscall.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <csignal>
@@ -356,18 +359,75 @@ void ForkedProcess::JoinInitialUserNamespace() {
                   "joining initial user namespace");
 }
 
-void ForkedProcess::JoinSharedPidNamespace() {
+void ForkedProcess::SetSharedPidNamespace() {
   FDCloser shared_pidns_fd;
   SAPI_RAW_CHECK(setup_comms_.RecvFD(&shared_pidns_fd),
                  "Failed to receive initial pid namespace FD");
   SAPI_RAW_PCHECK(setns(shared_pidns_fd.get(), CLONE_NEWPID) == 0,
                   "joining initial pid namespace");
+}
+
+void ForkedProcess::ForkIntoSharedPidNamespace() {
   pid_t pid = util::ForkWithFlags(CLONE_PARENT | SIGCHLD);
+  SAPI_RAW_PCHECK(pid != -1, "fork failed");
   if (pid != 0) {
     // We'll continue just in the child.
     _exit(0);
   }
+  latency_breakdown_.SetLatency(SetupLatencyBreakdown::kSharedPidInitFork,
+                                latency_stop_watch_.LapTime());
+}
+
+void ForkedProcess::JoinSharedPidNamespace() {
+  SetSharedPidNamespace();
+  ForkIntoSharedPidNamespace();
+}
+
+void ForkedProcess::ForkIntoSharedPidNamespaceWithRegularFork() {
+  // Open pidfds for this setup process and the forkserver before fork()
+  // (while still in the forkserver's PID namespace) so the child can wait for
+  // reparenting to complete before arming PR_SET_PDEATHSIG. Landlock requires
+  // Linux >= 6.12, so pidfd_open() (>= 5.3) is always available here.
+  pid_t self_pid = static_cast<pid_t>(util::Syscall(__NR_getpid));
+  FDCloser parent_pidfd(util::PidfdOpen(self_pid, 0));
+  SAPI_RAW_PCHECK(parent_pidfd.get() >= 0, "pidfd_open(self) failed");
+  pid_t forkserver_pid = static_cast<pid_t>(util::Syscall(__NR_getppid));
+  int fs_pidfd = util::PidfdOpen(forkserver_pid, 0);
+  if (fs_pidfd < 0 && errno == ESRCH) {
+    _exit(1);
+  }
+  SAPI_RAW_PCHECK(fs_pidfd >= 0, "pidfd_open(forkserver) failed");
+  FDCloser forkserver_pidfd(fs_pidfd);
+
+  // Use regular fork() so glibc updates THREAD_SELF->tid and resets pthread
+  // state in the child process. This must run after all setns()/unshare()
+  // calls so TSan's background thread does not make them fail with EINVAL.
+  pid_t pid = fork();
   SAPI_RAW_PCHECK(pid != -1, "fork failed");
+  if (pid != 0) {
+    // Continue only in the child (now in the shared PID namespace). This
+    // intermediate parent lives in the forkserver's PID namespace, so the child
+    // is reparented to the forkserver (which sets PR_SET_CHILD_SUBREAPER and
+    // SA_NOCLDWAIT).
+    _exit(0);
+  }
+
+  // Wait for the intermediate parent to exit. In Linux exit_notify(),
+  // forget_original_parent() finishes reparenting before do_notify_pidfd(),
+  // so POLLIN guarantees our parent is now the forkserver before we arm
+  // PR_SET_PDEATHSIG.
+  struct pollfd pfd = {.fd = parent_pidfd.get(), .events = POLLIN};
+  SAPI_RAW_PCHECK(TEMP_FAILURE_RETRY(poll(&pfd, 1, -1)) == 1,
+                  "waiting for intermediate parent exit");
+  // Arm PR_SET_PDEATHSIG before checking forkserver_pidfd so a forkserver exit
+  // right after reparenting cannot slip past without terminating the worker.
+  SanitizeEnvironment();
+  struct pollfd fs_pfd = {.fd = forkserver_pidfd.get(), .events = POLLIN};
+  int fs_rc = TEMP_FAILURE_RETRY(poll(&fs_pfd, 1, 0));
+  SAPI_RAW_PCHECK(fs_rc >= 0, "polling forkserver pidfd");
+  if (fs_rc > 0) {
+    _exit(1);
+  }
   latency_breakdown_.SetLatency(SetupLatencyBreakdown::kSharedPidInitFork,
                                 latency_stop_watch_.LapTime());
 }
@@ -401,9 +461,13 @@ void ForkedProcess::EnforceIsolation(FDCloser proc_self_fd, uid_t uid,
   if (request_.use_landlock()) {
     Namespace::EnforceLandlockIsolation(
         request_.clone_flags() | CLONE_NEWUSER, Mounts(request_.mount_specs()),
-        uid, gid, latency_breakdown_,
+        proc_self_fd.get(), latency_breakdown_,
         /*restrict_networking=*/request_.netns_mode() ==
             NETNS_MODE_SHARED_PER_FORKSERVER);
+    // EnforceLandlockIsolation() records its own sub-steps with a local
+    // stopwatch; lap the shared stopwatch so subsequent steps do not include
+    // Landlock isolation time.
+    (void)latency_stop_watch_.LapTime();
 
     // TODO(cffsmith): If UnotifyMonitor support is added back to Landlock mode,
     // we will need to launch an init process here to coordinate return values
@@ -426,10 +490,13 @@ void ForkedProcess::EnforceIsolation(FDCloser proc_self_fd, uid_t uid,
 
 void ForkedProcess::SetupNamespaces() {
   JoinInitialUserNamespace();
-  const bool use_shared_pidns =
-      request_.mount_specs().use_shared_mount_namespace() ||
-      request_.use_landlock();
-  if (use_shared_pidns) {
+  if (request_.use_landlock()) {
+    // In Landlock mode (where has_newpid is false and LaunchInit() does not
+    // run), defer forking into the shared PID namespace until after
+    // EnforceIsolation() so FORKSERVER_FORK can use regular fork() without
+    // spawning TSan's background thread before setns()/unshare().
+    SetSharedPidNamespace();
+  } else if (request_.mount_specs().use_shared_mount_namespace()) {
     JoinSharedPidNamespace();
   }
   const uid_t uid = getuid();
@@ -449,7 +516,9 @@ void ForkedProcess::SetupNamespaces() {
                                   latency_stop_watch_.LapTime());
     SanitizeEnvironment();
   }
-  FDCloser proc_self_fd(TEMP_FAILURE_RETRY(open("/proc/self", O_PATH)));
+  FDCloser proc_self_fd(
+      TEMP_FAILURE_RETRY(open("/proc/self", O_PATH | O_CLOEXEC)));
+  SAPI_RAW_PCHECK(proc_self_fd.get() != -1, "opening /proc/self");
   JoinMountNamespace();
   int32_t unshare_flags =
       request_.clone_flags() &
@@ -474,6 +543,13 @@ void ForkedProcess::SetupNamespaces() {
     LaunchInit();
     latency_breakdown_.SetLatency(SetupLatencyBreakdown::kInitLaunch,
                                   latency_stop_watch_.LapTime());
+  } else if (request_.use_landlock()) {
+    if (execve_fd_.get() >= 0) {
+      ForkIntoSharedPidNamespace();
+    } else {
+      ForkIntoSharedPidNamespaceWithRegularFork();
+    }
+    SanitizeEnvironment();
   }
 }
 
