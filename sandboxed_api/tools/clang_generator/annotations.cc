@@ -168,9 +168,12 @@ absl::StatusOr<std::vector<SandboxAnnotation>> GetSandboxAnnotations(
     for (size_t i = 1; i < ann_attr->args_size(); ++i) {
       arg_str =
           ann_attr->args_begin()[i]->tryEvaluateString(decl->getASTContext());
-      if (arg_str.has_value()) {
-        annotation.args.push_back(*std::move(arg_str));
+      if (!arg_str.has_value()) {
+        return absl::InvalidArgumentError(
+            absl::Substitute("arg $0: invalid sandbox annotation $1", decl_name,
+                             annotation.name));
       }
+      annotation.args.push_back(*std::move(arg_str));
     }
     annotations.push_back(std::move(annotation));
   }
@@ -1397,93 +1400,26 @@ absl::StatusOr<RecordAnnotations> ParseRecordAnnotations(
 
     DataMemberAnnotations member;
     member.name = field->getName();
-    member.ptr_dir = std::nullopt;
     if (callback_typedef != nullptr) {
       member.callback_typedef = callback_typedef->getNameAsString();
     }
     for (const auto& ann : annotations) {
+      bool size_matched = false;
+      ABSL_RETURN_IF_ERROR(TryParseSizeAnnotation(
+          "field", "field", member.name, ann,
+          /*allow_outparam=*/false, size_matched, member.size_type));
+      if (size_matched) {
+        continue;
+      }
       if (ann.name == "sandbox_opaque_ptr") {
-        if (!ann.args.empty()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: sandbox_opaque_ptr annotation takes no arguments",
-              member.name));
-        }
-        if (member.ptr_dir.has_value()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: duplicate pointer direction annotation", member.name));
-        }
-        member.ptr_dir = PointerDir::kSandboxOpaque;
-      } else if (ann.name == "elem_sized_by") {
-        if (ann.args.size() != 1) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: elem_sized_by annotation requires a size expression",
-              member.name));
-        }
-        if (!std::holds_alternative<std::monostate>(member.size_type)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: duplicate size annotation", member.name));
-        }
-        member.size_type = ElemSizedBy{ann.args[0]};
-      } else if (ann.name == "byte_sized_by") {
-        if (ann.args.size() != 1) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: byte_sized_by annotation requires a size expression",
-              member.name));
-        }
-        if (!std::holds_alternative<std::monostate>(member.size_type)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: duplicate size annotation", member.name));
-        }
-        member.size_type = ByteSizedBy{ann.args[0]};
-      } else if (ann.name == "null_terminated") {
-        if (!ann.args.empty()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: null_terminated annotation takes no arguments",
-              member.name));
-        }
-        if (!std::holds_alternative<std::monostate>(member.size_type)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: duplicate size annotation", member.name));
-        }
-        member.size_type = NullTerminated{};
-      } else if (ann.name == "sized_by_binding") {
-        if (ann.args.size() != 2) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: sized_by_binding annotation requires two arguments",
-              member.name));
-        }
-        if (!std::holds_alternative<std::monostate>(member.size_type)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: duplicate size annotation", member.name));
-        }
-        member.size_type =
-            SizedByBinding{StripQuotes(ann.args[0]), StripQuotes(ann.args[1]),
-                           /*is_elem_sized=*/false};
-      } else if (ann.name == "elem_sized_by_binding") {
-        if (ann.args.size() != 2) {
-          return absl::InvalidArgumentError(
-              absl::Substitute("field $0: elem_sized_by_binding annotation "
-                               "requires two arguments",
-                               member.name));
-        }
-        if (!std::holds_alternative<std::monostate>(member.size_type)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: duplicate size annotation", member.name));
-        }
-        member.size_type =
-            SizedByBinding{StripQuotes(ann.args[0]), StripQuotes(ann.args[1]),
-                           /*is_elem_sized=*/true};
+        ABSL_RETURN_IF_ERROR(CheckZeroArgs("field", member.name, ann));
+        ABSL_RETURN_IF_ERROR(SetPointerDir(member.ptr_dir, "field", member.name,
+                                           ann.name,
+                                           PointerDir::kSandboxOpaque));
       } else if (ann.name == "lifetime_malloc") {
-        if (!ann.args.empty()) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: lifetime_malloc annotation takes no arguments",
-              member.name));
-        }
-        if (!std::holds_alternative<std::monostate>(member.lifetime)) {
-          return absl::InvalidArgumentError(absl::Substitute(
-              "field $0: duplicate lifetime annotation", member.name));
-        }
-        member.lifetime = MallocLifetime{};
+        ABSL_RETURN_IF_ERROR(CheckZeroArgs("field", member.name, ann));
+        ABSL_RETURN_IF_ERROR(
+            SetLifetime(member.lifetime, "lifetime_malloc", MallocLifetime{}));
       } else {
         return absl::InvalidArgumentError(absl::Substitute(
             "field $0: annotation $1 is not supported for record members",
@@ -1524,15 +1460,6 @@ absl::StatusOr<RecordAnnotations> ParseRecordAnnotations(
           member.name));
     }
 
-    // We only expect ptr_dir to be kSandboxOpaque, if specified at all.
-    if (member.ptr_dir.has_value() &&
-        member.ptr_dir != PointerDir::kSandboxOpaque) {
-      return absl::InvalidArgumentError(absl::Substitute(
-          "field $0: only no pointer direction, or kSandboxOpaque, is supported"
-          " for record members",
-          member.name));
-    }
-
     if (decl.isUnion() &&
         (member.callback_typedef.has_value() ||
          !std::holds_alternative<std::monostate>(member.size_type) ||
@@ -1543,7 +1470,6 @@ absl::StatusOr<RecordAnnotations> ParseRecordAnnotations(
           "annotations",
           record_name.str(), member.name));
     }
-
     record_annotations.member_annotations.push_back(std::move(member));
   }
 

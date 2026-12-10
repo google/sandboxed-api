@@ -1265,6 +1265,14 @@ absl::Status ValidateParamAnnotations(
     }
   }
 
+  if (ann.context_bound.copy_from_and_bind.has_value() &&
+      ann.context_bound.retain_and_bind.has_value()) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "pointer argument $0: copy_from_and_bind_out_ptr cannot be combined "
+        "with retain_and_bind",
+        name));
+  }
+
   if (HasSizedByOutparam(ann.size_type) &&
       (ann.context_bound.retain_and_bind.has_value() ||
        ann.context_bound.copy_from_and_bind.has_value())) {
@@ -1940,10 +1948,10 @@ absl::StatusOr<ir::ParameterPayload> ConvertCallbackToIR(
   cb.idempotent =
       cb_typedef != nullptr ? cb_typedef->idempotent : ann.callback_idempotent;
 
-  ABSL_ASSIGN_OR_RETURN(std::vector<ast::ExtractedParam> extracted_params,
-                        ast::ExtractFunctionProtoParams(
-                            param->getTypeSourceInfo(),
-                            absl::StrCat("callback ", param->getName().str())));
+  ABSL_ASSIGN_OR_RETURN(
+      std::vector<ast::ExtractedParam> extracted_params,
+      ast::ExtractFunctionProtoParams(param->getTypeSourceInfo(),
+                                      absl::StrCat("callback ", name)));
   if (cb_typedef != nullptr) {
     for (size_t i = 0; i < extracted_params.size(); ++i) {
       extracted_params[i].name = cb_typedef->params[i].name;
@@ -3115,6 +3123,9 @@ int ParamRedeclRank(const clang::ParmVarDecl* param,
 // typedef, 1 for an unannotated callback typedef, and 0 otherwise.
 int ReturnTypeRedeclRank(clang::QualType type,
                          const ConversionContext& conv_ctx) {
+  if (HasAnnotatedPointeeTypedef(type, conv_ctx)) {
+    return 2;
+  }
   if (const clang::TypedefNameDecl* cb_td = FindCallbackTypedef(type);
       cb_td != nullptr) {
     return IsAnnotatedCallbackTypedef(*cb_td, conv_ctx) ? 2 : 1;

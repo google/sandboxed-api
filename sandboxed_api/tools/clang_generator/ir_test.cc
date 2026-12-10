@@ -997,6 +997,42 @@ TEST_F(IrConvertTest, ParseRecordAnnotationsRejectsUnknownMemberInSizeExpr) {
                          "references unknown member 'TypoDesc'")));
 }
 
+TEST_F(IrConvertTest, RejectsNonStringSandboxAnnotationArgument) {
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    extern "C" void non_string_arg(
+        int* buf [[clang::annotate("sandbox", "in_ptr", 1)]]
+                 [[clang::annotate("sandbox", "elem_sized_by", "4")]]);
+  )",
+                         "non_string_arg"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("arg buf: invalid sandbox annotation in_ptr")));
+}
+
+TEST_F(IrConvertTest,
+       ParseRecordAnnotationsRejectsDuplicateMemberSizeAnnotation) {
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+    struct DupSize {
+      char* buf;
+      int len;
+    };
+    inline void sandbox_annotation_1() {
+      struct DupSize {
+        char* buf [[clang::annotate("sandbox", "byte_sized_by", "len")]]
+                  [[clang::annotate("sandbox", "elem_sized_by", "len")]];
+        int len;
+      };
+    }
+    extern "C" void use_dup_size(
+        DupSize* rec [[clang::annotate("sandbox", "in_ptr")]]);
+  )",
+                         "use_dup_size"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("Cannot be sized by multiple types: elem_sized_by "
+                         "and other")));
+}
+
 TEST_F(IrConvertTest,
        StructSyncPrefixesSiblingFieldsInSizedByBindingForStructAndArray) {
   SAPI_ASSERT_OK_AND_ASSIGN(
@@ -5021,6 +5057,44 @@ TEST_F(IrConvertTest,
               StatusIs(absl::StatusCode::kInvalidArgument,
                        HasSubstr("struct_sync access path b->inner has "
                                  "unsupported pointee type")));
+
+  // 9. Combining `copy_from_and_bind_out_ptr` and `retain_and_bind` on the same
+  //    parameter must be rejected.
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    extern "C" void both_bindings(
+        void* ctx [[clang::annotate("sandbox", "sandbox_opaque_ptr")]],
+        int* buf [[clang::annotate("sandbox", "out_ptr")]]
+                 [[clang::annotate("sandbox", "elem_sized_by", "4")]]
+                 [[clang::annotate("sandbox", "copy_from_and_bind_out_ptr",
+                                   "ctx", "b")]]
+                 [[clang::annotate("sandbox", "retain_and_bind",
+                                   "ctx", "r")]]);
+  )",
+                                 "both_bindings"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("copy_from_and_bind_out_ptr cannot be "
+                                 "combined with retain_and_bind")));
+
+  // 10. The same combination on a `T**` buffer of a trivially copyable struct,
+  //     which the checks for pointee types would accept.
+  EXPECT_THAT(ConvertSnippetToIR(R"(
+    struct Ctx;
+    struct Palette {
+      unsigned char r;
+      unsigned char g;
+      unsigned char b;
+    };
+    extern "C" void both_bindings_outparam(
+        Ctx* ctx [[clang::annotate("sandbox", "sandbox_opaque_ptr")]],
+        Palette** out [[clang::annotate("sandbox", "copy_from_and_bind_out_ptr",
+                                        "ctx", "b1")]]
+            [[clang::annotate("sandbox", "retain_and_bind", "ctx", "r1")]]
+            [[clang::annotate("sandbox", "elem_sized_by", "256")]]);
+  )",
+                                 "both_bindings_outparam"),
+              StatusIs(absl::StatusCode::kInvalidArgument,
+                       HasSubstr("copy_from_and_bind_out_ptr cannot be "
+                                 "combined with retain_and_bind")));
 }
 
 TEST_F(IrConvertTest,
