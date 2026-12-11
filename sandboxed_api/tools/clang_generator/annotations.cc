@@ -371,12 +371,10 @@ std::optional<absl::string_view> FindUnsupportedCallbackAnnotation(
   if (annotations.context_bound.retain_and_bind.has_value()) {
     return "retain_and_bind";
   }
-  // Data-buffer direction annotations (`kIn`, `kOut`, `kInOut`) are invalid on
-  // the callback parameter itself; opaque pointer annotations remain valid
-  // because they describe the callback handle.
-  if (annotations.ptr_dir == PointerDir::kIn ||
-      annotations.ptr_dir == PointerDir::kOut ||
-      annotations.ptr_dir == PointerDir::kInOut) {
+  // Pointer direction annotations (including opaque pointer annotations) are
+  // invalid on callback parameters and C++ functors; callback conversion always
+  // emits a callback trampoline and does not consume `ptr_dir`.
+  if (annotations.ptr_dir.has_value()) {
     return "pointer_direction";
   }
   if (!std::holds_alternative<std::monostate>(annotations.size_type)) {
@@ -616,6 +614,16 @@ absl::Status CheckReturnBufferAnnotations(absl::string_view name,
     return absl::InvalidArgumentError(absl::Substitute(
         "$0: lifetime_malloc on a return value requires a non-function "
         "pointer return type",
+        name));
+  }
+  if (!is_param && type->isVoidType() &&
+      (annotations.ptr_dir.has_value() ||
+       !std::holds_alternative<std::monostate>(annotations.size_type) ||
+       !std::holds_alternative<std::monostate>(annotations.lifetime) ||
+       annotations.context_bound.copy_from_and_bind.has_value())) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0: void return value does not support pointer, size, lifetime, or "
+        "buffer-binding annotations",
         name));
   }
   return absl::OkStatus();
@@ -869,7 +877,7 @@ absl::StatusOr<Annotations> ParseReturnDeclAnnotations(
   }
   // Validate direction conflicts independent of attribute declaration order.
   if (std::holds_alternative<AliasHostPtrLifetime>(annotations.lifetime) &&
-      explicit_ptr_dir.has_value()) {
+      explicit_ptr_dir.has_value() && *explicit_ptr_dir != PointerDir::kOut) {
     return absl::InvalidArgumentError(absl::Substitute(
         "function return $0: alias_ptr implies out_ptr, so no direction needs "
         "to be specified",

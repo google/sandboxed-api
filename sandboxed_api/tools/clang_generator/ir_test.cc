@@ -6745,6 +6745,273 @@ TEST(IrValidationTest, RejectsDeepOrCallbackStructSyncInCallbacksAndInvokers) {
                          "supported in callbacks")));
 }
 
+TEST_F(IrConvertTest, AliasPtrAllowsRedundantOutPtr) {
+  for (const auto& [fn_name, decl] :
+       std::vector<std::pair<const char*, const char*>>{
+           {"alias_ret_out_first",
+            R"(
+              extern "C" [[clang::annotate("sandbox", "out_ptr")]]
+              [[clang::annotate("sandbox", "alias_ptr", "p")]]
+              char* alias_ret_out_first(
+                  char* p [[clang::annotate("sandbox", "in_ptr")]]);
+            )"},
+           {"alias_ret_alias_first",
+            R"(
+              extern "C" [[clang::annotate("sandbox", "alias_ptr", "p")]]
+              [[clang::annotate("sandbox", "out_ptr")]]
+              char* alias_ret_alias_first(
+                  char* p [[clang::annotate("sandbox", "in_ptr")]]);
+            )"},
+       }) {
+    SAPI_ASSERT_OK_AND_ASSIGN(Function fn, ConvertSnippetToIR(decl, fn_name));
+    ASSERT_TRUE(fn.return_value.has_value());
+    const auto* ret = fn.return_value->As<BufferParam>();
+    ASSERT_NE(ret, nullptr);
+    EXPECT_EQ(ret->direction, PointerDir::kOut);
+    const auto* alias = std::get_if<lifetime::AliasHostPtr>(&ret->lifetime);
+    ASSERT_NE(alias, nullptr);
+    EXPECT_EQ(alias->host_param_name, "p");
+  }
+}
+
+TEST_F(IrConvertTest, RejectsInvalidAnnotationsOnNonPointerParamsAndReturns) {
+  // Pointer, size, lifetime, and buffer-binding annotations on non-pointers
+  // must be rejected rather than silently ignored.
+  for (const auto& [fn_name, decl] :
+       std::vector<std::pair<const char*, const char*>>{
+           {"f_in_ptr",
+            R"(
+              extern "C" void f_in_ptr(
+                  int x [[clang::annotate("sandbox", "in_ptr")]]);
+            )"},
+           {"f_opaque",
+            R"(
+              extern "C" void f_opaque(
+                  int x [[clang::annotate("sandbox", "sandbox_opaque_ptr")]]);
+            )"},
+           {"f_sized",
+            R"(
+              extern "C" void f_sized(
+                  int x [[clang::annotate("sandbox", "elem_sized_by", "n")]],
+                  int n);
+            )"},
+           {"f_global",
+            R"(
+              extern "C" void f_global(
+                  int x
+                      [[clang::annotate("sandbox",
+                                        "lifetime_sandbox_global")]]);
+            )"},
+           {"f_retain",
+            R"(
+              extern "C" void f_retain(
+                  void* ctx
+                      [[clang::annotate("sandbox", "sandbox_opaque_ptr")]],
+                  int x
+                      [[clang::annotate("sandbox", "elem_sized_by", "4")]]
+                      [[clang::annotate("sandbox", "retain_and_bind", "ctx",
+                                        "b")]]);
+            )"},
+           {"f_clear_bindings",
+            R"(
+              extern "C" void f_clear_bindings(
+                  int handle
+                      [[clang::annotate("sandbox", "clear_bindings")]]);
+            )"},
+           {"f_ret_int",
+            R"(
+              extern "C" [[clang::annotate("sandbox", "out_ptr")]] int
+              f_ret_int();
+            )"},
+       }) {
+    EXPECT_THAT(
+        ConvertSnippetToIR(decl, fn_name),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("does not support pointer, size, lifetime, or "
+                           "buffer-binding annotations")));
+  }
+
+  EXPECT_THAT(
+      ConvertSnippetToIR(R"(
+        extern "C" [[clang::annotate("sandbox", "out_ptr")]] void f_void();
+      )",
+                         "f_void"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("void return value does not support pointer, size, "
+                         "lifetime, or buffer-binding annotations")));
+
+  // Function-level `bind_data` remains valid on integer and void functions.
+  EXPECT_THAT(ConvertSnippetToIR(
+                  R"cpp(
+                    extern "C"
+                        [[clang::annotate("sandbox", "bind_data",
+                                          "sapi::lwbox::ContextKey(handle)",
+                                          "size_t", "len", "n")]]
+                        int init_handle(int handle, unsigned long n);
+                  )cpp",
+                  "init_handle"),
+              IsOk());
+  EXPECT_THAT(ConvertSnippetToIR(
+                  R"cpp(
+                    extern "C"
+                        [[clang::annotate("sandbox", "bind_data",
+                                          "sapi::lwbox::ContextKey(handle)",
+                                          "size_t", "len", "n")]]
+                        void init_handle_void(int handle, unsigned long n);
+                  )cpp",
+                  "init_handle_void"),
+              IsOk());
+}
+
+TEST_F(IrConvertTest, RejectsInvalidAnnotationsOnCppStringsAndCallbacks) {
+  // Non-pointer C++ strings must reject pointer, size, lifetime, and
+  // buffer-binding annotations rather than silently ignoring them.
+  for (const auto& [fn_name, decl] :
+       std::vector<std::pair<const char*, const char*>>{
+           {"str_val_out",
+            R"(
+              void str_val_out(
+                  std::string s [[clang::annotate("sandbox", "out_ptr")]]);
+            )"},
+           {"str_view_opaque",
+            R"(
+              void str_view_opaque(
+                  std::string_view s
+                      [[clang::annotate("sandbox", "sandbox_opaque_ptr")]]);
+            )"},
+           {"str_ref_inout",
+            R"(
+              void str_ref_inout(
+                  std::string& s [[clang::annotate("sandbox", "inout_ptr")]]);
+            )"},
+           {"str_ref_sized",
+            R"(
+              void str_ref_sized(
+                  std::string& s
+                      [[clang::annotate("sandbox", "elem_sized_by", "4")]]);
+            )"},
+           {"str_const_ref_lifetime",
+            R"(
+              void str_const_ref_lifetime(
+                  const std::string& s
+                      [[clang::annotate("sandbox",
+                                        "lifetime_sandbox_global")]]);
+            )"},
+           {"str_ret_out",
+            R"(
+              [[clang::annotate("sandbox", "out_ptr")]] std::string
+              str_ret_out();
+            )"},
+       }) {
+    set_input_file(absl::StrCat(fn_name, ".cc"));
+    EXPECT_THAT(
+        ConvertSnippetToIR(absl::StrCat(kStdStubs, decl), fn_name),
+        StatusIs(absl::StatusCode::kInvalidArgument,
+                 HasSubstr("does not support pointer, size, lifetime, or "
+                           "buffer-binding annotations")));
+  }
+
+  // Pointer C++ strings still allow in/out/inout direction annotations, but
+  // reject size, lifetime, struct-sync, buffer-binding, and opaque pointer
+  // annotations.
+  for (const auto& [fn_name, decl] :
+       std::vector<std::pair<const char*, const char*>>{
+           {"str_ptr_sized",
+            R"(
+              void str_ptr_sized(
+                  std::string* s [[clang::annotate("sandbox", "inout_ptr")]]
+                                 [[clang::annotate("sandbox", "elem_sized_by",
+                                                   "4")]]);
+            )"},
+           {"str_ptr_clear",
+            R"(
+              void str_ptr_clear(
+                  std::string* s [[clang::annotate("sandbox", "inout_ptr")]]
+                                 [[clang::annotate("sandbox",
+                                                   "clear_bindings")]]);
+            )"},
+           {"str_ptr_shallow_struct_sync",
+            R"(
+              void str_ptr_shallow_struct_sync(
+                  std::string* s
+                      [[clang::annotate("sandbox", "inout_ptr")]]
+                      [[clang::annotate("sandbox", "shallow_struct_sync")]]);
+            )"},
+           {"str_ptr_struct_sync",
+            R"(
+              void str_ptr_struct_sync(
+                  std::string* s
+                      [[clang::annotate("sandbox", "inout_ptr")]]
+                      [[clang::annotate("sandbox", "struct_sync", "binding_1",
+                                        "{s->buf", "in_ptr}", "$")]]);
+            )"},
+       }) {
+    set_input_file(absl::StrCat(fn_name, ".cc"));
+    EXPECT_THAT(ConvertSnippetToIR(absl::StrCat(kStdStubs, decl), fn_name),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("does not support size, lifetime, "
+                                   "struct-sync, or buffer-binding "
+                                   "annotations")));
+  }
+  set_input_file("str_ptr_opaque.cc");
+  EXPECT_THAT(
+      ConvertSnippetToIR(absl::StrCat(kStdStubs, R"(
+        void str_ptr_opaque(
+            std::string* s
+                [[clang::annotate("sandbox", "sandbox_opaque_ptr")]]);
+      )"),
+                         "str_ptr_opaque"),
+      StatusIs(absl::StatusCode::kInvalidArgument,
+               HasSubstr("does not support opaque pointer annotations")));
+
+  // Function-level `bind_data` remains valid on C++ string-returning functions.
+  set_input_file("init_handle_str.cc");
+  EXPECT_THAT(ConvertSnippetToIR(
+                  absl::StrCat(kStdStubs, R"cpp(
+                    [[clang::annotate("sandbox", "bind_data",
+                                      "sapi::lwbox::ContextKey(handle)",
+                                      "size_t", "len", "n")]]
+                    std::string init_handle_str(int handle, unsigned long n);
+                  )cpp"),
+                  "init_handle_str"),
+              IsOk());
+
+  // Opaque pointer annotations on callbacks (both C++ functors and function
+  // pointers) are rejected instead of being ignored while emitting trampolines.
+  for (const auto& [fn_name, decl] :
+       std::vector<std::pair<const char*, const char*>>{
+           {"functor_sandbox_opaque",
+            R"(
+              void functor_sandbox_opaque(
+                  std::function<void(int)> cb
+                      [[clang::annotate("sandbox", "sandbox_opaque_ptr")]]);
+            )"},
+           {"functor_ref_host_opaque",
+            R"(
+              void functor_ref_host_opaque(
+                  const std::function<void(int)>& cb
+                      [[clang::annotate("sandbox", "host_opaque_ptr")]]);
+            )"},
+           {"fn_ptr_sandbox_opaque",
+            R"(
+              extern "C" void fn_ptr_sandbox_opaque(
+                  [[clang::annotate("sandbox", "sandbox_opaque_ptr")]] void (
+                      *cb)(int));
+            )"},
+           {"fn_ptr_host_opaque",
+            R"(
+              extern "C" void fn_ptr_host_opaque(
+                  [[clang::annotate("sandbox", "host_opaque_ptr")]] void (
+                      *cb)(int));
+            )"},
+       }) {
+    set_input_file(absl::StrCat(fn_name, ".cc"));
+    EXPECT_THAT(ConvertSnippetToIR(absl::StrCat(kStdStubs, decl), fn_name),
+                StatusIs(absl::StatusCode::kInvalidArgument,
+                         HasSubstr("pointer_direction cannot be placed on a "
+                                   "callback parameter")));
+  }
+}
 }  // namespace
 }  // namespace ir
 }  // namespace sapi

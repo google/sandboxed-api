@@ -2005,6 +2005,39 @@ absl::StatusOr<ir::ParameterPayload> ConvertCallbackToIR(
 absl::StatusOr<ir::CppStringParam> ConvertCppStringToIR(
     absl::string_view name, const ir::TypeInfo& type_info,
     const Annotations& ann, bool is_return_value) {
+  const bool has_unsupported_non_dir_ann =
+      ann.context_bound.copy_from_and_bind.has_value() ||
+      ann.context_bound.retain_and_bind.has_value() ||
+      ann.context_bound.clear_bindings || ann.shallow_struct_sync ||
+      !ann.struct_sync.empty() ||
+      !std::holds_alternative<std::monostate>(ann.size_type) ||
+      !std::holds_alternative<std::monostate>(ann.lifetime);
+  if (!type_info.is_pointer() &&
+      (has_unsupported_non_dir_ann || ann.ptr_dir.has_value())) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0 $1 with non-pointer type '$2' does not support pointer, size, "
+        "lifetime, or buffer-binding annotations",
+        is_return_value ? "return value" : "argument", name,
+        type_info.canonical_name));
+  }
+  if (type_info.is_pointer()) {
+    if (has_unsupported_non_dir_ann) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1 with C++ string pointer type '$2' does not support size, "
+          "lifetime, struct-sync, or buffer-binding annotations",
+          is_return_value ? "return value" : "argument", name,
+          type_info.canonical_name));
+    }
+    if (ann.ptr_dir == PointerDir::kSandboxOpaque ||
+        ann.ptr_dir == PointerDir::kHostOpaque) {
+      return absl::InvalidArgumentError(absl::Substitute(
+          "$0 $1 with C++ string pointer type '$2' does not support opaque "
+          "pointer annotations",
+          is_return_value ? "return value" : "argument", name,
+          type_info.canonical_name));
+    }
+  }
+
   ir::CppStringParam cpp_str;
   cpp_str.form = type_info.is_pointer()
                      ? ir::CppStringParam::Form::kPointer
@@ -2971,8 +3004,9 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
   }
 
   // Opaque pointers
-  if (ann.ptr_dir == PointerDir::kSandboxOpaque ||
-      ann.ptr_dir == PointerDir::kHostOpaque) {
+  if (ir_param.type.is_pointer() &&
+      (ann.ptr_dir == PointerDir::kSandboxOpaque ||
+       ann.ptr_dir == PointerDir::kHostOpaque)) {
     ir_param.payload = ir::OpaquePointerParam{
         .direction = *ann.ptr_dir,
         .lifetime = ToLifetimePolicy(ann.lifetime),
@@ -3024,6 +3058,17 @@ absl::StatusOr<ir::Parameter> ConvertParameterToIR(
     return absl::InvalidArgumentError(
         absl::Substitute("unexpected type kind $0 for value parameter $1",
                          static_cast<int>(ir_param.type.kind), name));
+  }
+  if (ann.context_bound.copy_from_and_bind.has_value() ||
+      ann.context_bound.retain_and_bind.has_value() ||
+      ann.context_bound.clear_bindings || ann.ptr_dir.has_value() ||
+      !std::holds_alternative<std::monostate>(ann.size_type) ||
+      !std::holds_alternative<std::monostate>(ann.lifetime)) {
+    return absl::InvalidArgumentError(absl::Substitute(
+        "$0 $1 with non-pointer type '$2' does not support pointer, size, "
+        "lifetime, or buffer-binding annotations",
+        is_return_value ? "return value" : "argument", name,
+        type.getAsString()));
   }
   if (ir_param.type.kind == ir::TypeKind::kStruct) {
     if (const clang::ASTContext* ast_ctx = GetASTContext(source);
