@@ -94,7 +94,7 @@ absl::StatusOr<sapi::file_util::fileops::FDCloser> CreateMemFdForSharedMemory(
 absl::StatusOr<std::unique_ptr<sandbox2::Buffer>> CreateSharedMemoryBuffer(
     const SharedMemoryConfig& config) {
   ABSL_ASSIGN_OR_RETURN(auto fd, CreateMemFdForSharedMemory(config));
-  if (ftruncate(fd.get(), config.size) < 0) {
+  if (TEMP_FAILURE_RETRY(ftruncate(fd.get(), config.size)) < 0) {
     return absl::ErrnoToStatus(errno, "Could not truncate shared memory file");
   }
 

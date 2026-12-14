@@ -20,6 +20,7 @@
 #include <sys/ptrace.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -69,6 +70,16 @@ TEST(UtilTest, TestCreateMemFd) {
   SAPI_ASSERT_OK_AND_ASSIGN(sapi::file_util::fileops::FDCloser fd,
                             CreateMemFd());
   EXPECT_THAT(fd.get(), Gt(1));
+}
+
+TEST(UtilTest, TestCreateMemFdWithSize) {
+  constexpr off_t kSize = 4096;
+  SAPI_ASSERT_OK_AND_ASSIGN(sapi::file_util::fileops::FDCloser fd,
+                            CreateMemFdWithSize(kSize));
+  EXPECT_THAT(fd.get(), Gt(1));
+  struct stat stat_buf;
+  ASSERT_THAT(fstat(fd.get(), &stat_buf), Eq(0));
+  EXPECT_THAT(stat_buf.st_size, Eq(kSize));
 }
 
 TEST(CharPtrArrayTest, FromStringVector) {

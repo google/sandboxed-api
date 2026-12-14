@@ -83,7 +83,7 @@ absl::StatusOr<std::unique_ptr<Buffer>> Buffer::Expand(
   if (other->size_ == size) {
     return other;
   }
-  if (fallocate(other->fd_.get(), 0, 0, size) != 0) {
+  if (TEMP_FAILURE_RETRY(fallocate(other->fd_.get(), 0, 0, size)) != 0) {
     return absl::ErrnoToStatus(errno, "Could not extend buffer fd");
   }
   uint8_t* new_buf_ = reinterpret_cast<uint8_t*>(

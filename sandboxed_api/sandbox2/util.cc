@@ -284,7 +284,7 @@ absl::StatusOr<FDCloser> CreateMemFd(const char* name, uintptr_t flags) {
 absl::StatusOr<FDCloser> CreateMemFdWithSize(size_t size, const char* name,
                                              uintptr_t flags) {
   ABSL_ASSIGN_OR_RETURN(FDCloser tmp_fd, CreateMemFd(name, flags));
-  if (ftruncate(tmp_fd.get(), size) < 0) {
+  if (TEMP_FAILURE_RETRY(ftruncate(tmp_fd.get(), size)) < 0) {
     return absl::ErrnoToStatus(errno, "ftruncate");
   }
   return tmp_fd;
