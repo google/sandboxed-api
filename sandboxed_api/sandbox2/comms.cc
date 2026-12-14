@@ -835,7 +835,9 @@ void Comms::SharedMemComms::SocketObserver::Run() {
       return;
     }
     if (pollfd[0].revents & (POLLHUP | POLLERR)) {
-      comms_->Terminate();
+      // Terminate only the underlying transport (not `comms_`), so `RawRecv`
+      // drains remaining buffered bytes and then returns 0 for clean EOF.
+      comms_->transport_->Terminate();
       return;
     }
     if (pollfd[1].revents != 0) {
@@ -858,7 +860,14 @@ ssize_t Comms::SharedMemComms::RawSend(const void* data, size_t len) {
   auto status = transport_->Send(
       absl::Span<const uint8_t>(static_cast<const uint8_t*>(data), len));
   if (!status.ok()) {
-    LOG(ERROR) << "RawSend failed: " << status;
+    // AsynchronousByteTransport returns OutOfRange for out-of-bounds indices
+    // and Aborted when the connection is closed.
+    if (absl::IsAborted(status)) {
+      errno = EPIPE;
+    } else {
+      LOG(ERROR) << "RawSend failed: " << status;
+      errno = EIO;
+    }
     return -1;
   }
   return len;
@@ -868,7 +877,11 @@ ssize_t Comms::SharedMemComms::RawRecv(void* data, size_t len) {
   auto status =
       transport_->Recv(absl::Span<uint8_t>(static_cast<uint8_t*>(data), len));
   if (!status.ok()) {
+    if (absl::IsAborted(status) && !IsTerminated()) {
+      return 0;
+    }
     LOG(ERROR) << "RawRecv failed: " << status;
+    errno = EIO;
     return -1;
   }
   return len;
@@ -883,7 +896,11 @@ std::optional<ssize_t> Comms::SharedMemComms::RawExchange(const void* send_data,
                                 send_len),
       absl::Span<uint8_t>(static_cast<uint8_t*>(recv_data), recv_len));
   if (!status.ok()) {
-    LOG(ERROR) << "RawExchange failed: " << status;
+    if (absl::IsAborted(status)) {
+      VLOG(2) << "RawExchange aborted on closed connection: " << status;
+    } else {
+      LOG(ERROR) << "RawExchange failed: " << status;
+    }
     return -1;
   }
   return recv_len;

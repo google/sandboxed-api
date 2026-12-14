@@ -115,6 +115,8 @@ class AsynchronousByteTransport {
   void Terminate();
 
  private:
+  friend class AsynchronousByteTransportPeer;
+
   static constexpr size_t kUsableDataSize = (1ULL << 29) - 1;
   static constexpr uint32_t kWaitForReadingBit = 1 << 31;
   static constexpr uint32_t kWaitForWritingBit = 1 << 30;

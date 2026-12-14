@@ -43,6 +43,8 @@
 #include "absl/strings/str_cat.h"
 #include "absl/strings/string_view.h"
 #include "absl/synchronization/notification.h"
+#include "absl/time/clock.h"
+#include "absl/time/time.h"
 #include "absl/types/span.h"
 #include "sandboxed_api/sandbox2/comms_test.pb.h"
 #include "sandboxed_api/sandbox2/sanitizer.h"
@@ -1006,6 +1008,38 @@ TEST(Comms, SharedMemoryExchangeTLV) {
     EXPECT_THAT(recv_value, Eq(0xDEADBEEF));
   };
   HandleCommunication(a, b);
+}
+
+TEST(Comms, SharedMemoryDrainsBufferedMessagesAfterPeerDisconnect) {
+  static constexpr size_t kSharedMemorySize = 1024 * 1024;
+  int sv[2];
+  ASSERT_NE(socketpair(AF_UNIX, SOCK_STREAM, 0, sv), -1);
+
+  Comms server(sv[0]);
+  sapi::Thread peer([fd = sv[1]]() {
+    Comms client(fd);
+    ASSERT_THAT(client.RecvSharedMemUpgrade(), IsOk());
+    ASSERT_THAT(client.SendUint64(0x1122334455667788ULL), IsTrue());
+    ASSERT_THAT(client.SendUint64(0x99AABBCCDDEEFF00ULL), IsTrue());
+    // Destroying `client` terminates the transport and closes `sv[1]`,
+    // delivering `POLLHUP` to the server's `SocketObserver` before the server
+    // reads the buffered messages.
+  });
+  ASSERT_THAT(server.SendSharedMemUpgradeRequest(kSharedMemorySize), IsOk());
+  peer.Join();
+  // Let `SocketObserver` observe `POLLHUP` on `sv[0]`.
+  absl::SleepFor(absl::Milliseconds(20));
+
+  uint64_t v1 = 0;
+  uint64_t v2 = 0;
+  EXPECT_THAT(server.RecvUint64(&v1), IsTrue());
+  EXPECT_THAT(v1, Eq(0x1122334455667788ULL));
+  EXPECT_THAT(server.RecvUint64(&v2), IsTrue());
+  EXPECT_THAT(v2, Eq(0x99AABBCCDDEEFF00ULL));
+
+  uint64_t v3 = 0;
+  EXPECT_THAT(server.RecvUint64(&v3), IsFalse());
+  EXPECT_THAT(server.IsTerminated(), IsTrue());
 }
 
 TEST(CommsTest, SendWithBrokenPipeFails) {

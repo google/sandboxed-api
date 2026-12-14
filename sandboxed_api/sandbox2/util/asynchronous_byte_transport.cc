@@ -239,7 +239,7 @@ absl::Status AsynchronousByteTransport::Write(absl::Span<const uint8_t> data,
     uint32_t write_index = state & kWriteIndexMask;
 
     if (write_index > data_size()) {
-      return absl::AbortedError("Write index out of bounds");
+      return absl::OutOfRangeError("Write index out of bounds");
     }
 
     if (chunk.size() > data_size() - write_index) {
@@ -269,29 +269,49 @@ absl::Status AsynchronousByteTransport::Read(absl::Span<uint8_t> data) {
 
   uint32_t state;
   while (!data.empty()) {
+    if (last_data_was_read_) {
+      return absl::AbortedError("Connection closed");
+    }
     state = channel->state.load(std::memory_order_acquire);
     uint32_t write_index = state & kWriteIndexMask;
 
     if (write_index > read_data_.size()) {
-      return absl::AbortedError("Write index out of bounds");
+      return absl::OutOfRangeError("Write index out of bounds");
     }
 
     uint32_t& read_index = GetReadIndex();
     if (read_index > write_index) {
-      return absl::AbortedError("Read index out of bounds");
+      return absl::OutOfRangeError("Read index out of bounds");
     }
 
     absl::Span<const uint8_t> read_buffer =
         read_data_.subspan(read_index, write_index);
     if (read_buffer.empty()) {
-      uint32_t termination_state =
-          termination_state_.load(std::memory_order_relaxed);
-      if (termination_state & kConnectionClosedBit ||
-          state & kConnectionClosedBit) {
+      if (state & kConnectionClosedBit) {
         return absl::AbortedError("Connection closed");
       }
-      WaitForReading(channel, state);
-      continue;
+      if (termination_state_.load(std::memory_order_acquire) &
+          kConnectionClosedBit) {
+        // Re-check `channel->state` once after observing `termination_state_`:
+        // `Terminate()` runs after the peer's final write, so if the peer wrote
+        // data and exited after the initial load above, the new `write_index`
+        // is now visible and must be drained before reporting EOF.
+        state = channel->state.load(std::memory_order_acquire);
+        write_index = state & kWriteIndexMask;
+        if (write_index > read_data_.size()) {
+          return absl::OutOfRangeError("Write index out of bounds");
+        }
+        if (read_index > write_index) {
+          return absl::OutOfRangeError("Read index out of bounds");
+        }
+        read_buffer = read_data_.subspan(read_index, write_index);
+        if (read_buffer.empty()) {
+          return absl::AbortedError("Connection closed");
+        }
+      } else {
+        WaitForReading(channel, state);
+        continue;
+      }
     }
 
     size_t chunk_size =
@@ -311,12 +331,20 @@ absl::Status AsynchronousByteTransport::Read(absl::Span<uint8_t> data) {
       // we can support legitimate scenarios where the client sends size_of_buf
       // - 1 bytes and then closes the connection. In this case, the host still
       // needs to read the last chunk of data.
-      if (state & kConnectionClosedBit ||
-          termination_state_.load(std::memory_order_relaxed) &
-              kConnectionClosedBit) {
+      //
+      // Sample `termination_state_` before `ResetWriteIndex`: if `Terminate()`
+      // runs after `ResetWriteIndex` resets `write_index` to 0, the peer may
+      // have appended another chunk before exiting. Conversely, if the peer
+      // appended more bytes before `ResetWriteIndex`, the CAS fails and returns
+      // false, leaving `read_index` pointing at the unread suffix so subsequent
+      // reads drain it before reporting EOF.
+      const bool closed_before_reset =
+          (termination_state_.load(std::memory_order_acquire) &
+           kConnectionClosedBit) != 0;
+      if (ResetWriteIndex(channel, state) &&
+          ((state & kConnectionClosedBit) != 0 || closed_before_reset)) {
         last_data_was_read_ = true;
       }
-      ResetWriteIndex(channel, state);
     }
   }
 
@@ -338,6 +366,7 @@ bool AsynchronousByteTransport::ResetWriteIndex(ChannelHeader* channel,
     // again. Otherwise, we might just never reset the write index and enter a
     // deadlock.
     state |= (state_copy & (kWaitForWritingBit | kConnectionClosedBit));
+    new_state = state & kConnectionClosedBit;
     if (state != state_copy ||
         !channel->state.compare_exchange_strong(state, new_state,
                                                 std::memory_order_release)) {
@@ -451,7 +480,7 @@ void AsynchronousByteTransport::Terminate() {
                                  std::memory_order_relaxed);
   read_channel_->state.fetch_or(kConnectionClosedBit,
                                 std::memory_order_relaxed);
-  termination_state_.fetch_or(kConnectionClosedBit, std::memory_order_relaxed);
+  termination_state_.fetch_or(kConnectionClosedBit, std::memory_order_release);
 
   WakeInternal(write_channel_, kWakeAllCount);
   WakeInternal(read_channel_, kWakeAllCount);

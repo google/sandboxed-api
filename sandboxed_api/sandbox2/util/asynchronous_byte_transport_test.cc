@@ -20,6 +20,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -44,6 +45,35 @@
 #include "sandboxed_api/util/thread.h"
 
 namespace sandbox2 {
+
+class AsynchronousByteTransportPeer {
+ public:
+  static constexpr uint32_t kConnectionClosedBit =
+      AsynchronousByteTransport::kConnectionClosedBit;
+  static constexpr uint32_t kWriteIndexMask =
+      AsynchronousByteTransport::kWriteIndexMask;
+
+  // Simulates `Read` finishing a chunk (`state = write_index`, read before
+  // `Terminate()`) while the peer concurrently sets `kConnectionClosedBit` on
+  // `read_channel_->state`. `ResetWriteIndex` must preserve
+  // `kConnectionClosedBit` on the retry CAS.
+  static bool SimulateConcurrentCloseDuringResetWriteIndex(
+      AsynchronousByteTransport* transport, uint32_t write_index) {
+    transport->read_channel_->state.store(write_index | kConnectionClosedBit,
+                                          std::memory_order_release);
+    return transport->ResetWriteIndex(transport->read_channel_, write_index);
+  }
+
+  static uint32_t LoadReadChannelState(AsynchronousByteTransport* transport) {
+    return transport->read_channel_->state.load(std::memory_order_acquire);
+  }
+
+  static void StoreReadChannelState(AsynchronousByteTransport* transport,
+                                    uint32_t state) {
+    transport->read_channel_->state.store(state, std::memory_order_release);
+  }
+};
+
 namespace {
 
 using ::absl_testing::StatusIs;
@@ -460,6 +490,26 @@ TEST_P(AsynchronousByteTransportTest, TwoReadsAfterConnectionClosedFails) {
 }
 
 TEST_P(AsynchronousByteTransportTest,
+       DrainsMultipleChunksBeforeEofWhenPeerTerminatesConcurrently) {
+  std::vector<uint8_t> header(12, 'h');
+  std::vector<uint8_t> body(64, 'b');
+  test_helper_.RequestSend(header);
+  test_helper_.RequestSend(body);
+  test_helper_.RequestTerminate();
+
+  std::vector<uint8_t> header_recv(header.size());
+  std::vector<uint8_t> body_recv(body.size());
+  ABSL_ASSERT_OK(GetTransport()->Recv(absl::MakeSpan(header_recv)));
+  EXPECT_EQ(header_recv, header);
+  ABSL_ASSERT_OK(GetTransport()->Recv(absl::MakeSpan(body_recv)));
+  EXPECT_EQ(body_recv, body);
+
+  std::vector<uint8_t> eof_recv(1);
+  EXPECT_THAT(GetTransport()->Recv(absl::MakeSpan(eof_recv)),
+              StatusIs(absl::StatusCode::kAborted, "Connection closed"));
+}
+
+TEST_P(AsynchronousByteTransportTest,
        ReadMoreThanBufferWillNotTriggerOutOfBounds) {
   std::vector<uint8_t> data(10, 'a');
   ABSL_ASSERT_OK(GetTransport()->Send(
@@ -490,10 +540,10 @@ TEST_P(AsynchronousByteTransportTest, WriteIndexOutOfBounds) {
 
   EXPECT_THAT(
       GetTransport()->Send(data),
-      StatusIs(absl::StatusCode::kAborted, "Write index out of bounds"));
+      StatusIs(absl::StatusCode::kOutOfRange, "Write index out of bounds"));
   EXPECT_THAT(
       GetTransport()->Recv(absl::MakeSpan(data)),
-      StatusIs(absl::StatusCode::kAborted, "Write index out of bounds"));
+      StatusIs(absl::StatusCode::kOutOfRange, "Write index out of bounds"));
 }
 
 TEST_P(AsynchronousByteTransportTest, ReadIndexOutOfBounds) {
@@ -505,8 +555,56 @@ TEST_P(AsynchronousByteTransportTest, ReadIndexOutOfBounds) {
 
   memset(GetBufferData().data(), 0, 4 << 10);
 
+  EXPECT_THAT(
+      GetTransport()->Recv(absl::MakeSpan(data_recv)),
+      StatusIs(absl::StatusCode::kOutOfRange, "Read index out of bounds"));
+}
+
+TEST_P(AsynchronousByteTransportTest,
+       ResetWriteIndexPreservesConcurrentConnectionClosedBit) {
+  ASSERT_TRUE(
+      AsynchronousByteTransportPeer::
+          SimulateConcurrentCloseDuringResetWriteIndex(GetTransport(), 16));
+  EXPECT_EQ(AsynchronousByteTransportPeer::LoadReadChannelState(GetTransport()),
+            AsynchronousByteTransportPeer::kConnectionClosedBit);
+
+  std::vector<uint8_t> data_recv(16);
   EXPECT_THAT(GetTransport()->Recv(absl::MakeSpan(data_recv)),
-              StatusIs(absl::StatusCode::kAborted, "Read index out of bounds"));
+              StatusIs(absl::StatusCode::kAborted, "Connection closed"));
+}
+
+TEST_P(AsynchronousByteTransportTest,
+       TerminateStopsDrainingEvenIfPeerClearsConnectionClosedBit) {
+  std::vector<uint8_t> data(10, 'a');
+  test_helper_.RequestSend(data);
+  // Wait for the sandboxee to finish publishing `data` into the read channel
+  // before terminating locally.
+  while ((AsynchronousByteTransportPeer::LoadReadChannelState(GetTransport()) &
+          AsynchronousByteTransportPeer::kWriteIndexMask) < data.size()) {
+    absl::SleepFor(absl::Milliseconds(1));
+  }
+
+  // Local `Terminate()` records closure in both shared channel state and
+  // host-private `termination_state_`.
+  GetTransport()->Terminate();
+
+  // Simulate a compromised peer clearing `kConnectionClosedBit` in shared
+  // memory while leaving the buffered bytes in place.
+  AsynchronousByteTransportPeer::StoreReadChannelState(GetTransport(),
+                                                       data.size());
+
+  // The buffered bytes are drained, and host-private `termination_state_` must
+  // still latch `last_data_was_read_`.
+  std::vector<uint8_t> data_recv(data.size());
+  ABSL_ASSERT_OK(GetTransport()->Recv(absl::MakeSpan(data_recv)));
+  EXPECT_EQ(data_recv, data);
+
+  // Even if the peer subsequently publishes more bytes without setting
+  // `kConnectionClosedBit`, further reads must fail closed.
+  AsynchronousByteTransportPeer::StoreReadChannelState(GetTransport(),
+                                                       data.size());
+  EXPECT_THAT(GetTransport()->Recv(absl::MakeSpan(data_recv)),
+              StatusIs(absl::StatusCode::kAborted, "Connection closed"));
 }
 
 INSTANTIATE_TEST_SUITE_P(

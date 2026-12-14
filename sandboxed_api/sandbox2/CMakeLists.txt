@@ -1139,6 +1139,7 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
     absl::span
     absl::strings
     absl::synchronization
+    absl::time
     benchmark
     sandbox2::comms
     sandbox2::comms_test_proto
