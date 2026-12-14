@@ -539,6 +539,39 @@ TEST(PolicyBuilderTest,
   EXPECT_THAT(builder.TryBuild(), IsOk());
 }
 
+TEST(PolicyBuilderTest, AddNetworkProxyPolicyWithUnixFilterSocketpairOrdering) {
+  {
+    PolicyBuilder builder;
+    builder.AllowSyscall(__NR_socketpair)
+        .AddNetworkProxyPolicy(/*filter_unix_sockets=*/true);
+    EXPECT_THAT(builder.TryBuild(),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("after __NR_socket or __NR_socketpair")));
+  }
+  {
+    PolicyBuilder builder;
+    builder.AddPolicyOnSyscall(__NR_socketpair, {ALLOW})
+        .AddNetworkProxyHandlerPolicy(/*filter_unix_sockets=*/true);
+    EXPECT_THAT(builder.TryBuild(),
+                StatusIs(absl::StatusCode::kFailedPrecondition,
+                         HasSubstr("after __NR_socket or __NR_socketpair")));
+  }
+  {
+    PolicyBuilder builder;
+    builder.AllowSyscall(__NR_socketpair)
+        .AddNetworkProxyPolicy(/*filter_unix_sockets=*/false);
+    EXPECT_THAT(builder.TryBuild(), IsOk());
+  }
+  {
+    PolicyBuilder builder;
+    PolicyBuilderPeer(&builder).SetLandlockAbiVersion(8);
+    builder.EnableLandlock(sandbox2::EnableLandlock())
+        .AddNetworkProxyHandlerPolicy(/*filter_unix_sockets=*/true)
+        .AllowSyscall(__NR_socketpair);
+    EXPECT_THAT(builder.TryBuild(), IsOk());
+  }
+}
+
 TEST(PolicyBuilderTest,
      EnableLandlockNetworkProxyWithoutUnixFilterSucceedsOnAbiV9AndV10) {
   for (int abi_version : {9, 10}) {

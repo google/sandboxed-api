@@ -56,6 +56,9 @@ ABSL_FLAG(bool, test_connect_unix, false,
           "Test connect with UNIX domain stream socket.");
 ABSL_FLAG(bool, test_dgram_unix_blocked, false,
           "Test datagram socket(AF_UNIX, SOCK_DGRAM, 0) creation is blocked.");
+ABSL_FLAG(bool, test_socketpair_unix, false,
+          "Test AF_UNIX socketpair(2) blocks SOCK_DGRAM and allows "
+          "SOCK_STREAM when permitted by policy.");
 ABSL_FLAG(std::string, unix_socket_path, "",
           "Path to UNIX socket for testing.");
 
@@ -224,6 +227,39 @@ int main(int argc, char* argv[]) {
           << "socket(AF_UNIX, SOCK_DGRAM, 0) failed with unexpected error";
     }
     return 10;
+  }
+
+  if (absl::GetFlag(FLAGS_test_socketpair_unix)) {
+    int sv[2] = {-1, -1};
+    constexpr int kBlockedTypes[] = {SOCK_DGRAM, SOCK_DGRAM | SOCK_CLOEXEC};
+    for (int type : kBlockedTypes) {
+      if (socketpair(AF_UNIX, type, 0, sv) == 0) {
+        LOG(ERROR) << "socketpair(AF_UNIX, " << type
+                   << ", 0) succeeded unexpectedly";
+        close(sv[0]);
+        close(sv[1]);
+        return 10;
+      }
+      if (errno != EACCES) {
+        PLOG(ERROR) << "socketpair(AF_UNIX, " << type
+                    << ", 0) failed with unexpected error";
+        return 11;
+      }
+    }
+    constexpr int kAllowedTypes[] = {
+        SOCK_STREAM,
+        SOCK_STREAM | SOCK_CLOEXEC,
+        SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK,
+    };
+    for (int type : kAllowedTypes) {
+      if (socketpair(AF_UNIX, type, 0, sv) != 0) {
+        PLOG(ERROR) << "socketpair(AF_UNIX, " << type << ", 0) failed";
+        return 12;
+      }
+      close(sv[0]);
+      close(sv[1]);
+    }
+    return 0;
   }
 
   absl::StatusOr<FDCloser> client = ConnectToServer(port);

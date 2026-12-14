@@ -451,6 +451,47 @@ TEST(NetworkProxyTest, ProxyDatagramUnixSocketBlocked) {
   EXPECT_THAT(result.reason_code(), Eq(EXIT_SUCCESS));
 }
 
+TEST(NetworkProxyTest, ProxyUnixSocketpairFiltering) {
+  SKIP_SANITIZERS;
+  const std::string path =
+      GetTestSourcePath("sandbox2/testcases/network_proxy");
+
+  std::vector<std::string> args = {
+      "network_proxy",
+      "--test_socketpair_unix",
+  };
+  auto executor = std::make_unique<Executor>(path, args);
+  executor->limits()->set_walltime_limit(absl::Seconds(3));
+
+  PolicyBuilder builder;
+  builder.AllowDynamicStartup(sandbox2::MapExec())
+      .AllowExit()
+      .AllowWrite()
+      .AllowRead()
+      .AllowTcMalloc()
+      .AddNetworkProxyHandlerPolicy(/*filter_unix_sockets=*/true)
+      .AllowSyscall(__NR_socketpair)
+      .AllowLlvmCoverage()
+      .AddLibrariesForBinary(path)
+      .AddDirectory("/sys", false)
+      .AddDirectory("/proc", false);
+
+  if (sandbox2::IsLandlockSupported()) {
+    builder.EnableLandlock(sandbox2::EnableLandlock()).AddFile(path);
+  }
+
+  SAPI_ASSERT_OK_AND_ASSIGN(auto policy, builder.TryBuild());
+
+  Sandbox2 s2(std::move(executor), std::move(policy));
+  ASSERT_TRUE(s2.RunAsync());
+
+  ASSERT_TRUE(s2.comms()->SendInt32(-1));
+
+  sandbox2::Result result = s2.AwaitResult();
+  ASSERT_THAT(result.final_status(), Eq(Result::OK));
+  EXPECT_THAT(result.reason_code(), Eq(EXIT_SUCCESS));
+}
+
 INSTANTIATE_TEST_SUITE_P(NetworkProxyTest, NetworkProxyTest,
                          ::testing::Combine(::testing::Bool(),
                                             ::testing::Bool()));

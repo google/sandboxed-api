@@ -83,6 +83,7 @@
 #include <asm/prctl.h>
 #elif defined(SAPI_PPC64_LE)
 #include <asm/termbits.h>  // On PPC, TCGETS macro needs termios
+#include <linux/net.h>
 #endif
 
 #ifndef MAP_FIXED_NOREPLACE
@@ -1710,7 +1711,7 @@ absl::StatusOr<std::unique_ptr<Policy>> PolicyBuilder::TryBuild(
     //    UnrestrictedNetworking() (netns_mode_ == NETNS_MODE_NONE), OR
     // 2) The caller configured NetworkProxyHandler with UNIX socket path
     //    filtering, so seccomp traps connect() to the proxy allowlist and
-    //    restricts AF_UNIX socket() to SOCK_STREAM.
+    //    restricts AF_UNIX socket()/socketpair() to SOCK_STREAM.
     // Starting in Landlock ABI v9 (LANDLOCK_ACCESS_FS_RESOLVE_UNIX), pathname
     // AF_UNIX sockets are restricted by Landlock filesystem rules, so neither
     // UnrestrictedNetworking() nor NetworkProxyHandler is required.
@@ -1720,7 +1721,8 @@ absl::StatusOr<std::unique_ptr<Policy>> PolicyBuilder::TryBuild(
       bool has_unrestricted_networking = (netns_mode_ == NETNS_MODE_NONE);
       // Check the AddNetworkProxyHandlerPolicy() argument rather than
       // AllowedEndpoints::filter_unix_sockets(): AllowUnixSocket() sets the
-      // latter without installing the AF_UNIX socket() seccomp rule.
+      // latter without installing the AF_UNIX socket()/socketpair() seccomp
+      // rules.
       if (!has_unrestricted_networking &&
           !network_proxy_handler_filters_unix_sockets_) {
         return absl::FailedPreconditionError(
@@ -2023,10 +2025,12 @@ PolicyBuilder& PolicyBuilder::AddNetworkProxyPolicy(bool filter_unix_sockets) {
         "at most once"));
     return *this;
   }
-  // An earlier socket(2) rule would run before the AF_UNIX SOCK_STREAM-only
-  // rule below and could allow AF_UNIX datagram sockets.
+  // Earlier socket(2) or socketpair(2) rules would run before the AF_UNIX
+  // SOCK_STREAM-only rules below and could allow AF_UNIX datagram sockets.
   bool socket_handled = handled_syscalls_.contains(__NR_socket) ||
-                        custom_policy_syscalls_.contains(__NR_socket);
+                        custom_policy_syscalls_.contains(__NR_socket) ||
+                        handled_syscalls_.contains(__NR_socketpair) ||
+                        custom_policy_syscalls_.contains(__NR_socketpair);
 #ifdef SAPI_PPC64_LE
   socket_handled = socket_handled ||
                    handled_syscalls_.contains(__NR_socketcall) ||
@@ -2035,8 +2039,8 @@ PolicyBuilder& PolicyBuilder::AddNetworkProxyPolicy(bool filter_unix_sockets) {
   if (filter_unix_sockets && socket_handled) {
     SetError(absl::FailedPreconditionError(
         "AddNetworkProxyPolicy or AddNetworkProxyHandlerPolicy with "
-        "filter_unix_sockets cannot be used after __NR_socket has already been "
-        "allowed or handled"));
+        "filter_unix_sockets cannot be used after __NR_socket or "
+        "__NR_socketpair has already been allowed or handled"));
     return *this;
   }
 
@@ -2052,32 +2056,45 @@ PolicyBuilder& PolicyBuilder::AddNetworkProxyPolicy(bool filter_unix_sockets) {
       __NR_close,
       __NR_gettid,
   });
-  AddPolicyOnSyscall(__NR_socket, {
-                                      ARG_32(0),
-                                      JEQ32(AF_INET, ALLOW),
-                                      JEQ32(AF_INET6, ALLOW),
-                                  });
   if (filter_unix_sockets) {
     allowed_endpoints_->set_filter_unix_sockets(true);
-    // When UNIX socket filtering is enabled, restrict AF_UNIX socket creation
-    // to SOCK_STREAM so connectionless datagram sockets (which allow sendto/
-    // sendmsg path bypasses and suffer from TOCTOU parsing risks) are blocked.
-    // Callers requiring datagram sockets should pre-open connected socket FDs
-    // on the host and pass them into the sandbox directly.
-    AddPolicyOnSyscall(
-        __NR_socket, [](bpf_labels& labels) -> std::vector<sock_filter> {
+    // When UNIX socket filtering is enabled, reject non-SOCK_STREAM AF_UNIX
+    // socket(2) and socketpair(2) creation: connectionless and paired AF_UNIX
+    // SOCK_DGRAM sockets can sendto/sendmsg arbitrary pathname sockets, and
+    // seccomp cannot safely filter path pointers due to TOCTOU. Callers
+    // requiring datagram sockets should pre-open connected socket FDs on the
+    // host and pass them into the sandbox directly.
+    //
+    // Leave SOCK_STREAM (with optional SOCK_CLOEXEC/SOCK_NONBLOCK) and
+    // non-AF_UNIX domains to fall through; __NR_socket then allows AF_UNIX
+    // below while __NR_socketpair remains fail-closed unless allowed later.
+    static_assert((SOCK_STREAM & (SOCK_CLOEXEC | SOCK_NONBLOCK)) == 0);
+    AddPolicyOnSyscalls(
+        {__NR_socket, __NR_socketpair},
+        [](bpf_labels& labels) -> std::vector<sock_filter> {
           return {
               ARG_32(0),
               JNE32(AF_UNIX, JUMP(&labels, not_unix)),
               ARG_32(1),
-              JEQ32(SOCK_STREAM, ALLOW),
-              JEQ32(SOCK_STREAM | SOCK_CLOEXEC, ALLOW),
-              JEQ32(SOCK_STREAM | SOCK_NONBLOCK, ALLOW),
-              JEQ32(SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, ALLOW),
+              BPF_STMT(BPF_ALU | BPF_AND | BPF_K,
+                       ~static_cast<uint32_t>(SOCK_CLOEXEC | SOCK_NONBLOCK)),
+              JEQ32(SOCK_STREAM, JUMP(&labels, not_unix)),
               ERRNO(EACCES),
               LABEL(&labels, not_unix),
           };
         });
+    AddPolicyOnSyscall(__NR_socket, {
+                                        ARG_32(0),
+                                        JEQ32(AF_INET, ALLOW),
+                                        JEQ32(AF_INET6, ALLOW),
+                                        JEQ32(AF_UNIX, ALLOW),
+                                    });
+  } else {
+    AddPolicyOnSyscall(__NR_socket, {
+                                        ARG_32(0),
+                                        JEQ32(AF_INET, ALLOW),
+                                        JEQ32(AF_INET6, ALLOW),
+                                    });
   }
   AddPolicyOnSyscall(__NR_getsockopt,
                      [](bpf_labels& labels) -> std::vector<sock_filter> {
@@ -2092,15 +2109,18 @@ PolicyBuilder& PolicyBuilder::AddNetworkProxyPolicy(bool filter_unix_sockets) {
                      });
 #ifdef SAPI_PPC64_LE
   if (filter_unix_sockets) {
-    // Block SYS_SOCKET via __NR_socketcall when filtering UNIX sockets because
-    // seccomp-bpf cannot inspect its userspace pointer arguments to block
-    // AF_UNIX SOCK_DGRAM sockets; modern PPC64LE libc uses __NR_socket.
-    AddPolicyOnSyscall(__NR_socketcall, {
-                                            ARG_32(0),
-                                            JEQ32(SYS_SOCKET, ERRNO(EACCES)),
-                                            JEQ32(SYS_GETSOCKOPT, ALLOW),
-                                            JEQ32(SYS_RECVMSG, ALLOW),
-                                        });
+    // Block SYS_SOCKET and SYS_SOCKETPAIR via __NR_socketcall when filtering
+    // UNIX sockets because seccomp-bpf cannot inspect their userspace pointer
+    // arguments to block AF_UNIX SOCK_DGRAM sockets; modern PPC64LE libc uses
+    // __NR_socket and __NR_socketpair.
+    AddPolicyOnSyscall(__NR_socketcall,
+                       {
+                           ARG_32(0),
+                           JEQ32(SYS_SOCKET, ERRNO(EACCES)),
+                           JEQ32(SYS_SOCKETPAIR, ERRNO(EACCES)),
+                           JEQ32(SYS_GETSOCKOPT, ALLOW),
+                           JEQ32(SYS_RECVMSG, ALLOW),
+                       });
   } else {
     AddPolicyOnSyscall(__NR_socketcall, {
                                             ARG_32(0),
