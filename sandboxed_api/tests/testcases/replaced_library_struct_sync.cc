@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 
+#include "absl/base/attributes.h"
 #include "absl/log/check.h"
 
 int kMixedStructSandboxData = 0x12345678;
@@ -104,10 +105,8 @@ void InitCallbackHolder(CallbackHolder* holder, int scale) {
   holder->scale = scale;
 }
 
-#if defined(__clang__)
-__attribute__((no_sanitize("cfi")))
-#endif
-int ApplyCallbackHolder(const CallbackHolder* holder, int value) {
+ABSL_ATTRIBUTE_NO_SANITIZE_CFI int ApplyCallbackHolder(
+    const CallbackHolder* holder, int value) {
   if (holder->transform == nullptr) {
     return -1;
   }
