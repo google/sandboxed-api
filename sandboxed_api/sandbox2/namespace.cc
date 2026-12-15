@@ -83,12 +83,14 @@ void PrepareChroot(const Mounts& mounts, int newroot_fd) {
   // Walk the tree and perform all the mount operations.
   mounts.CreateMounts(".");
 
+  uintptr_t root_flags = MS_BIND | MS_REMOUNT | MS_NOSUID | MS_NODEV;
   if (mounts.IsRootReadOnly()) {
-    // Remount the chroot read-only
-    SAPI_RAW_PCHECK(
-        mount(".", ".", "", MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr) == 0,
-        "remounting chroot read-only failed");
+    root_flags |= MS_RDONLY;
+  } else if (!mounts.GetMountSpecs().allow_write_executable()) {
+    root_flags |= MS_NOEXEC;
   }
+  SAPI_RAW_PCHECK(mount(".", ".", "", root_flags, nullptr) == 0,
+                  "remounting chroot failed");
 }
 
 void TryDenySetgroups(int proc_self_fd) {
@@ -303,8 +305,9 @@ void Namespace::InitializeNamespaces(uid_t uid, gid_t gid,
   // Mount the per-sandboxee tmpfs onto the private /newroot mountpoint in the
   // initial tmpfs (unreachable from /realroot and any sandboxee), and pin it
   // with an O_PATH FD before chrooting to /realroot.
-  SAPI_RAW_PCHECK(mount("none", kNewRootPath, "tmpfs", 0, nullptr) == 0,
-                  "mounting rootfs failed");
+  SAPI_RAW_PCHECK(
+      mount("none", kNewRootPath, "tmpfs", MS_NOSUID | MS_NODEV, nullptr) == 0,
+      "mounting rootfs failed");
   FDCloser newroot_fd(TEMP_FAILURE_RETRY(
       open(kNewRootPath, O_PATH | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)));
   SAPI_RAW_PCHECK(newroot_fd.get() != -1, "opening newroot");
@@ -419,7 +422,8 @@ void Namespace::InitializeInitialNamespaces(uid_t uid, gid_t gid) {
   // Overmount an existing root-owned directory (/proc) inside this private
   // mount namespace so we never create or resolve predictable paths in host
   // /tmp. pivot_root() immediately detaches the tmpfs from /realroot/proc.
-  SAPI_RAW_PCHECK(mount("none", kInitialPivotPath, "tmpfs", 0, nullptr) == 0,
+  SAPI_RAW_PCHECK(mount("none", kInitialPivotPath, "tmpfs",
+                        MS_NOSUID | MS_NODEV, nullptr) == 0,
                   "mounting rootfs failed");
   std::string realroot_path = file::JoinPath(kInitialPivotPath, "realroot");
   SAPI_RAW_PCHECK(mkdir(realroot_path.c_str(), 0700) == 0,
@@ -431,9 +435,10 @@ void Namespace::InitializeInitialNamespaces(uid_t uid, gid_t gid) {
       syscall(__NR_pivot_root, kInitialPivotPath, realroot_path.c_str()) != -1,
       "pivot root");
   SAPI_RAW_PCHECK(symlink("/realroot/proc", "/proc") != -1, "symlinking /proc");
-  SAPI_RAW_PCHECK(
-      mount("/", "/", "", MS_BIND | MS_REMOUNT | MS_RDONLY, nullptr) == 0,
-      "remounting rootfs read-only failed");
+  SAPI_RAW_PCHECK(mount("/", "/", "",
+                        MS_BIND | MS_REMOUNT | MS_RDONLY | MS_NOSUID | MS_NODEV,
+                        nullptr) == 0,
+                  "remounting rootfs read-only failed");
 }
 
 void Namespace::SetupIDMaps(int proc_self_fd, uid_t uid, gid_t gid) {

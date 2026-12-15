@@ -41,14 +41,18 @@
 //    Connects a SOCK_STREAM AF_UNIX socket to <unix_socket_path>.
 // ./binary 17 <unix_socket_path>:
 //    Sends a datagram via a SOCK_DGRAM AF_UNIX socket to <unix_socket_path>.
-// ./binary 18 <exec_path>:
-//    Forks and executes <exec_path>, reporting "exec_success" or
+// ./binary 18 <exec_path> [<copy_dst_path>]:
+//    Optionally copies <exec_path> to <copy_dst_path> (mode 0755), then forks
+//    and executes the target binary, reporting "exec_success" or
 //    "exec_failed:<errno>".
 // ./binary 19:
 //    Tests socket() creation across AF_UNIX, AF_INET, AF_INET6, AF_NETLINK,
 //    AF_PACKET, and AF_VSOCK domains.
 // ./binary 20 <tcp_port> <udp_port>:
 //    Tests TCP bind/connect and UDP bind/connect/sendto on 127.0.0.1.
+// ./binary 21 <path>:
+//    Calls statvfs(<path>) and reports set mount flags among "ro", "nosuid",
+//    "nodev", and "noexec" (or "statvfs_failed:<errno>").
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <ifaddrs.h>
@@ -57,6 +61,7 @@
 #include <signal.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <sys/wait.h>
@@ -331,14 +336,22 @@ int main(int argc, char* argv[]) {
       break;
     }
     case 18: {
+      std::string target_path = argv[2];
+      if (argc > 3) {
+        if (!sapi::file_util::fileops::CopyFile(argv[2], argv[3], 0755)) {
+          result.push_back(absl::StrCat("copy_failed:", errno));
+          break;
+        }
+        target_path = argv[3];
+      }
       int pipefd[2];
       PCHECK(pipe2(pipefd, O_CLOEXEC) == 0);
       pid_t pid = fork();
       PCHECK(pid >= 0);
       if (pid == 0) {
         close(pipefd[0]);
-        char* child_argv[] = {argv[2], nullptr};
-        execve(argv[2], child_argv, environ);
+        char* child_argv[] = {target_path.data(), nullptr};
+        execve(target_path.c_str(), child_argv, environ);
         int err = errno;
         sapi::file_util::fileops::WriteToFD(
             pipefd[1], reinterpret_cast<const char*>(&err), sizeof(err));
@@ -469,6 +482,27 @@ int main(int argc, char* argv[]) {
                                : absl::StrCat("udp_sendto:err_", errno));
         }
         close(usend);
+      }
+      break;
+    }
+    case 21: {
+      CHECK_GE(argc, 3);
+      struct statvfs st = {};
+      if (statvfs(argv[2], &st) != 0) {
+        result.push_back(absl::StrCat("statvfs_failed:", errno));
+        break;
+      }
+      if (st.f_flag & ST_RDONLY) {
+        result.push_back("ro");
+      }
+      if (st.f_flag & ST_NOSUID) {
+        result.push_back("nosuid");
+      }
+      if (st.f_flag & ST_NODEV) {
+        result.push_back("nodev");
+      }
+      if (st.f_flag & ST_NOEXEC) {
+        result.push_back("noexec");
       }
       break;
     }

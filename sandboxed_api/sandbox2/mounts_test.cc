@@ -349,6 +349,18 @@ TEST(MountTreeTest, TestIsWritable) {
   EXPECT_FALSE(IsWritable(nodes[6]));
 }
 
+TEST(MountTreeTest, IsRootReadOnlyDefaultsToTrue) {
+  Mounts mounts;
+  EXPECT_TRUE(mounts.IsRootReadOnly());
+
+  mounts.SetRootWritable();
+  EXPECT_FALSE(mounts.IsRootReadOnly());
+
+  MountSpecs empty_specs;
+  Mounts mounts_from_empty_specs(empty_specs);
+  EXPECT_TRUE(mounts_from_empty_specs.IsRootReadOnly());
+}
+
 TEST(MountTreeTest, TestHasSameTarget) {
   MountTree::Node nodes[10];
   MountTree::FileNode* fn0 = nodes[0].mutable_file_node();

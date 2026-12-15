@@ -566,7 +566,72 @@ TEST(NamespaceTest, WriteExecutable) {
                 ElementsAre("exec_success"));
   }
 
+  // SetRootWritable() without Allow(WriteExecutable()) mounts / with MS_NOEXEC.
+  {
+    SAPI_ASSERT_OK_AND_ASSIGN(auto policy,
+                              CreateDefaultPermissiveTestPolicy(path)
+                                  .AddFileAt(path, "/binary_path")
+                                  .SetRootWritable()
+                                  .TryBuild());
+    EXPECT_THAT(RunSandboxeeWithArgsAndPolicy(
+                    path, {path, "18", "/binary_path", "/root_exec"},
+                    std::move(policy)),
+                ElementsAre("exec_failed:EACCES"));
+  }
+
+  // With Allow(WriteExecutable()), SetRootWritable() omits MS_NOEXEC on / and
+  // allows executing files written to /.
+  {
+    SAPI_ASSERT_OK_AND_ASSIGN(auto policy,
+                              CreateDefaultPermissiveTestPolicy(path)
+                                  .AddFileAt(path, "/binary_path")
+                                  .SetRootWritable()
+                                  .Allow(WriteExecutable())
+                                  .TryBuild());
+    EXPECT_THAT(RunSandboxeeWithArgsAndPolicy(
+                    path, {path, "18", "/binary_path", "/root_exec"},
+                    std::move(policy)),
+                ElementsAre("exec_success"));
+  }
+
   file_util::fileops::DeleteRecursively(temp_dir);
+}
+
+TEST(NamespaceTest, RootMountFlags) {
+  const std::string path = GetTestcaseBinPath("namespace");
+
+  // Default read-only root has ST_RDONLY, ST_NOSUID, and ST_NODEV.
+  {
+    SAPI_ASSERT_OK_AND_ASSIGN(
+        auto policy, CreateDefaultPermissiveTestPolicy(path).TryBuild());
+    EXPECT_THAT(RunSandboxeeWithArgsAndPolicy(path, {path, "21", "/"},
+                                              std::move(policy)),
+                ElementsAre("ro", "nosuid", "nodev"));
+  }
+
+  // SetRootWritable() without Allow(WriteExecutable()) preserves ST_NOSUID and
+  // ST_NODEV and adds ST_NOEXEC.
+  {
+    SAPI_ASSERT_OK_AND_ASSIGN(
+        auto policy,
+        CreateDefaultPermissiveTestPolicy(path).SetRootWritable().TryBuild());
+    EXPECT_THAT(RunSandboxeeWithArgsAndPolicy(path, {path, "21", "/"},
+                                              std::move(policy)),
+                ElementsAre("nosuid", "nodev", "noexec"));
+  }
+
+  // SetRootWritable() with Allow(WriteExecutable()) preserves ST_NOSUID and
+  // ST_NODEV while omitting ST_NOEXEC.
+  {
+    SAPI_ASSERT_OK_AND_ASSIGN(auto policy,
+                              CreateDefaultPermissiveTestPolicy(path)
+                                  .SetRootWritable()
+                                  .Allow(WriteExecutable())
+                                  .TryBuild());
+    EXPECT_THAT(RunSandboxeeWithArgsAndPolicy(path, {path, "21", "/"},
+                                              std::move(policy)),
+                ElementsAre("nosuid", "nodev"));
+  }
 }
 
 }  // namespace

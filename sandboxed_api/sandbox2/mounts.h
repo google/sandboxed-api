@@ -168,8 +168,8 @@ class Mounts {
 
   bool IsRootReadOnly() const {
     const MountTree& mount_tree = mount_specs_.mount_tree();
-    return mount_tree.has_node() && mount_tree.node().has_root_node() &&
-           !mount_tree.node().root_node().writable();
+    return !(mount_tree.has_node() && mount_tree.node().has_root_node() &&
+             mount_tree.node().root_node().writable());
   }
 
   // Lists the outside and inside entries of the input tree in the output
