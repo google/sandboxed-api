@@ -342,6 +342,35 @@ TEST_P(AsynchronousByteTransportTest, SendWillRead) {
   ABSL_ASSERT_OK(GetTransport()->Send(std::vector<uint8_t>(10, 'c')));
 }
 
+TEST_P(AsynchronousByteTransportTest, SendWillReadMultiChunk) {
+  for (size_t size : {size_t{8192}, size_t{8193}, size_t{16384}}) {
+    std::vector<uint8_t> data_a(size, 'a');
+    std::vector<uint8_t> data_b(size, 'b');
+    std::vector<uint8_t> data_c(10, 'c');
+    test_helper_.RequestRecv(data_a);
+    test_helper_.RequestExchange(data_b, data_c);
+    // Wait for the sandboxee to block in Recv() (setting kWaitForReadingBit) so
+    // Exchange() must only transfer control on the final chunk.
+    absl::SleepFor(absl::Milliseconds(10));
+    std::vector<uint8_t> data_recv(size);
+    ABSL_ASSERT_OK(GetTransport()->Exchange(data_a, absl::MakeSpan(data_recv)));
+    ASSERT_EQ(data_recv, data_b);
+    ABSL_ASSERT_OK(GetTransport()->Send(data_c));
+  }
+  // Also exercise a payload larger than a single half-buffer (forces
+  // WaitForWriting) while keeping the queued reply small on the control socket.
+  std::vector<uint8_t> large_a(GetBufferSize(), 'x');
+  std::vector<uint8_t> small_b(10, 'y');
+  std::vector<uint8_t> small_c(10, 'z');
+  test_helper_.RequestRecv(large_a);
+  test_helper_.RequestExchange(small_b, small_c);
+  absl::SleepFor(absl::Milliseconds(10));
+  std::vector<uint8_t> small_recv(10);
+  ABSL_ASSERT_OK(GetTransport()->Exchange(large_a, absl::MakeSpan(small_recv)));
+  ASSERT_EQ(small_recv, small_b);
+  ABSL_ASSERT_OK(GetTransport()->Send(small_c));
+}
+
 TEST_P(AsynchronousByteTransportTest, SendRecvMultipleWillRead) {
   static constexpr int kNumberOfIterations = 100;
   for (int i = 0; i < kNumberOfIterations; ++i) {

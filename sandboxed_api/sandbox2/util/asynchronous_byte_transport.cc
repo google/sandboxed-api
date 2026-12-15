@@ -250,7 +250,7 @@ absl::Status AsynchronousByteTransport::Write(absl::Span<const uint8_t> data,
     memcpy(data_ptr + write_index, chunk.data(), chunk.size());
 
     if (!UpdateWriteIndex(channel, state, write_index + chunk.size(),
-                          will_then_read)) {
+                          will_then_read && chunk.size() == data.size())) {
       continue;
     }
 
