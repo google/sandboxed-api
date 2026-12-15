@@ -143,6 +143,12 @@ absl::Status WaitForTaskToStop(pid_t pid, absl::Duration timeout) {
   return absl::OkStatus();
 }
 
+bool IsRunningUnderGvisor() {
+  static bool under_gvisor = sapi::file_util::fileops::Exists(
+      "/proc/gvisor/kernel_is_gvisor", /*fully_resolve=*/false);
+  return under_gvisor;
+}
+
 }  // namespace
 
 PtraceMonitor::PtraceMonitor(Executor* executor, Policy* policy, Notify* notify,
@@ -819,7 +825,7 @@ void PtraceMonitor::ActionProcessSyscallViolation(
 
 void PtraceMonitor::EventPtraceSeccomp(pid_t pid) {
   absl::StatusOr<Syscall> syscall = Regs::FetchSeccompSyscallInfo(pid);
-  if (!syscall.ok()) {
+  if (!syscall.ok() && !IsRunningUnderGvisor()) {
     // Ignore if the process was killed in the meanwhile or moved out of the
     // seccomp stop into PTRACE_EVENT_EXIT (PTRACE_SYSCALL_INFO_NONE).
     if (absl::IsNotFound(syscall.status()) ||
@@ -843,6 +849,10 @@ void PtraceMonitor::EventPtraceSeccomp(pid_t pid) {
     LOG(ERROR) << "failed to fetch regs: " << status;
     SetExitStatusCode(Result::INTERNAL_ERROR, Result::FAILED_FETCH);
     return;
+  }
+
+  if (!syscall.ok() && IsRunningUnderGvisor()) {
+    syscall = regs.ToSyscall(Syscall::GetHostArch());
   }
 
   // If the architecture of the syscall used is different from the current host
