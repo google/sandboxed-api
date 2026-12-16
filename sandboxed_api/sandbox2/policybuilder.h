@@ -601,6 +601,7 @@ class PolicyBuilder final {
   // Allows these syscalls:
   // - fork, vfork, clone (via AllowFork())
   // - set_robust_list
+  // - sched_getparam, sched_getscheduler, sched_yield
   // - mmap without PROT_EXEC (via AllowMmapWithoutExec())
   // - mprotect without PROT_EXEC (via AllowMprotectWithoutExec())
   PolicyBuilder& AllowMultithreading();

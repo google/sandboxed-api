@@ -1082,7 +1082,14 @@ PolicyBuilder& PolicyBuilder::AllowFork() {
 
 PolicyBuilder& PolicyBuilder::AllowMultithreading() {
   AllowFork();
-  AllowSyscall(__NR_set_robust_list);
+  // Contended mutexes (e.g. absl::Mutex via pthread_getschedparam and
+  // std::this_thread::yield) query scheduling parameters and yield.
+  AllowSyscalls({
+      __NR_set_robust_list,
+      __NR_sched_getparam,
+      __NR_sched_getscheduler,
+      __NR_sched_yield,
+  });
   AllowMmapWithoutExec();
   AllowMprotectWithoutExec();
   return *this;

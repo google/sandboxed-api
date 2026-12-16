@@ -379,6 +379,24 @@ TEST_P(PolicyTest, SystemMallocWorks) {
   EXPECT_THAT(result.reason_code(), Eq(EXIT_SUCCESS));
 }
 
+// Test that AllowMultithreading() allows creating threads and running
+// scheduling queries and yields (e.g. from contended absl::Mutex) without
+// AllowTcMalloc().
+TEST_P(PolicyTest, AllowMultithreadingWorks) {
+  SKIP_SANITIZERS;
+  std::unique_ptr<Sandbox2> s2 =
+      CreateTestSandbox({"policy", "18"}, MinimalTestcasePolicyBuilder()
+                                              .AllowSystemMalloc()
+                                              .AllowMultithreading()
+                                              .AllowWrite()
+                                              .AllowSyscall(__NR_futex)
+                                              .AllowSyscall(__NR_madvise));
+  Result result = s2->Run();
+
+  ASSERT_THAT(result.final_status(), Eq(Result::OK)) << result.ToString();
+  EXPECT_THAT(result.reason_code(), Eq(EXIT_SUCCESS));
+}
+
 // Complicated test to see that AddPolicyOnSyscalls work as
 // expected. Specifically a worrisome corner-case would be that the logic was
 // almost correct, but that the jump targets were off slightly. This uses the

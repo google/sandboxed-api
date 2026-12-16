@@ -19,6 +19,7 @@
 #include <linux/filter.h>
 #include <linux/prctl.h>
 #include <linux/seccomp.h>
+#include <pthread.h>
 #include <sched.h>
 #include <sys/prctl.h>
 #include <sys/ptrace.h>
@@ -263,6 +264,32 @@ void TestStackedSeccompTraceOutOfRangeData() {
   exit(EXIT_FAILURE);
 }
 
+void* MultithreadingWorker(void*) {
+  int policy = 0;
+  sched_param param = {};
+  if (pthread_getschedparam(pthread_self(), &policy, &param) != 0) {
+    printf("pthread_getschedparam failed\n");
+    exit(EXIT_FAILURE);
+  }
+  if (sched_yield() != 0) {
+    printf("sched_yield failed: %d\n", errno);
+    exit(EXIT_FAILURE);
+  }
+  return nullptr;
+}
+
+void TestMultithreading() {
+  pthread_t thread;
+  if (pthread_create(&thread, nullptr, MultithreadingWorker, nullptr) != 0) {
+    printf("pthread_create failed\n");
+    exit(EXIT_FAILURE);
+  }
+  if (pthread_join(thread, nullptr) != 0) {
+    printf("pthread_join failed\n");
+    exit(EXIT_FAILURE);
+  }
+}
+
 int main(int argc, char* argv[]) {
   // Disable buffering.
   setbuf(stdin, nullptr);
@@ -326,6 +353,9 @@ int main(int argc, char* argv[]) {
 #endif  // SAPI_X86_64
     case 17:
       TestStackedSeccompTraceOutOfRangeData();
+      break;
+    case 18:
+      TestMultithreading();
       break;
     default:
       printf("Unknown test: %d\n", testno);
