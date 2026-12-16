@@ -19,6 +19,7 @@
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -34,6 +35,7 @@
 
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/check.h"
 #include "absl/status/status.h"
 #include "absl/status/status_matchers.h"
@@ -52,7 +54,9 @@
 #include "sandboxed_api/sandbox2/policybuilder.h"
 #include "sandboxed_api/sandbox2/result.h"
 #include "sandboxed_api/sandbox2/sandbox2.h"
+#include "sandboxed_api/sandbox2/util.h"
 #include "sandboxed_api/testing.h"
+#include "sandboxed_api/util/file_helpers.h"
 #include "sandboxed_api/util/fileops.h"
 #include "sandboxed_api/util/path.h"
 #include "sandboxed_api/util/temp_file.h"
@@ -73,6 +77,7 @@ class PolicyBuilderPeer {
 
 namespace {
 
+using ::absl_testing::IsOk;
 using ::absl_testing::StatusIs;
 using ::sapi::CreateDefaultPermissiveTestPolicy;
 using ::sapi::GetTestSourcePath;
@@ -80,6 +85,7 @@ using ::sapi::GetTestTempPath;
 using ::testing::Contains;
 using ::testing::ElementsAre;
 using ::testing::Eq;
+using ::testing::IsEmpty;
 using ::testing::NotNull;
 using ::testing::SizeIs;
 
@@ -87,10 +93,14 @@ std::string GetTestcaseBinPath(absl::string_view bin_name) {
   return GetTestSourcePath(absl::StrCat("sandbox2/testcases/", bin_name));
 }
 
-PolicyBuilder CreateLandlockPermissiveTestPolicy(absl::string_view bin_path) {
-  PolicyBuilder builder = CreateDefaultPermissiveTestPolicy(bin_path)
-                              .AddFile(bin_path)
-                              .EnableLandlock(sandbox2::EnableLandlock());
+PolicyBuilder CreateLandlockPermissiveTestPolicy(absl::string_view bin_path,
+                                                 bool add_binary = true) {
+  PolicyBuilder builder =
+      CreateDefaultPermissiveTestPolicy(bin_path).EnableLandlock(
+          sandbox2::EnableLandlock());
+  if (add_binary) {
+    builder.AddFile(bin_path);
+  }
   if (GetLandlockAbiVersion() < 9) {
     builder.AddNetworkProxyHandlerPolicy(/*filter_unix_sockets=*/true);
   }
@@ -884,6 +894,89 @@ TEST_F(LandlockTest, LandlockV10NetworkRestriction) {
   ASSERT_THAT(res_netns_host, SizeIs(1));
   EXPECT_EQ(std::string(res_netns_host[0].c_str()), host_netns);
 }
+
+TEST_F(LandlockTest, ExecWithoutAddFile) {
+  const std::string path = GetTestcaseBinPath("namespace");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      std::string temp_dir,
+      sapi::CreateTempDir(GetTestTempPath("landlock_exec_")));
+  absl::Cleanup cleanup = [&temp_dir] {
+    sapi::file_util::fileops::DeleteRecursively(temp_dir);
+  };
+  const std::string blocked_file = sapi::file::JoinPath(temp_dir, "blocked");
+  ASSERT_THAT(
+      sapi::file::SetContents(blocked_file, "secret", sapi::file::Defaults()),
+      IsOk());
+
+  SAPI_ASSERT_OK_AND_ASSIGN(auto policy, CreateLandlockPermissiveTestPolicy(
+                                             path, /*add_binary=*/false)
+                                             .TryBuild());
+
+  // Execution succeeds via the execve_fd rule, while unmounted files stay
+  // blocked by Landlock.
+  EXPECT_THAT(RunSandboxeeWithArgsAndPolicy(path, {path, "9", blocked_file},
+                                            std::move(policy)),
+              IsEmpty());
+}
+
+TEST_F(LandlockTest, ExecReplacedBinaryFd) {
+  const std::string path = GetTestcaseBinPath("namespace");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      std::string temp_dir,
+      sapi::CreateTempDir(GetTestTempPath("landlock_exec_fd_")));
+  absl::Cleanup cleanup = [&temp_dir] {
+    sapi::file_util::fileops::DeleteRecursively(temp_dir);
+  };
+  const std::string exec_file = sapi::file::JoinPath(temp_dir, "exec_bin");
+  ASSERT_TRUE(sapi::file_util::fileops::CopyFile(path, exec_file, 0755));
+
+  sapi::file_util::fileops::FDCloser exec_fd(
+      open(exec_file.c_str(), O_PATH | O_CLOEXEC));
+  ASSERT_GE(exec_fd.get(), 0);
+
+  // Replace exec_file with a new inode so AddFile(exec_file) binds to a
+  // different inode than exec_fd.
+  ASSERT_EQ(unlink(exec_file.c_str()), 0);
+  ASSERT_THAT(
+      sapi::file::SetContents(exec_file, "replacement", sapi::file::Defaults()),
+      IsOk());
+
+  SAPI_ASSERT_OK_AND_ASSIGN(auto policy, CreateLandlockPermissiveTestPolicy(
+                                             path, /*add_binary=*/false)
+                                             .AddFile(exec_file)
+                                             .TryBuild());
+
+  Sandbox2 sandbox(std::make_unique<Executor>(
+                       exec_fd.Release(), std::vector<std::string>{exec_file}),
+                   std::move(policy));
+  Result result = sandbox.Run();
+  EXPECT_THAT(result.final_status(), Eq(Result::OK));
+  EXPECT_THAT(result.reason_code(), Eq(0));
+}
+
+TEST_F(LandlockTest, ExecFromMemFd) {
+  const std::string path = GetTestcaseBinPath("namespace");
+  SAPI_ASSERT_OK_AND_ASSIGN(sapi::file_util::fileops::FDCloser memfd,
+                            util::CreateMemFd("exec"));
+  std::string data;
+  ASSERT_THAT(sapi::file::GetContents(path, &data, sapi::file::Defaults()),
+              IsOk());
+  ASSERT_TRUE(sapi::file_util::fileops::WriteToFD(memfd.get(), data.data(),
+                                                  data.size()));
+  ASSERT_EQ(fchmod(memfd.get(), 0555), 0);
+
+  SAPI_ASSERT_OK_AND_ASSIGN(auto policy, CreateLandlockPermissiveTestPolicy(
+                                             path, /*add_binary=*/false)
+                                             .TryBuild());
+
+  Sandbox2 sandbox(std::make_unique<Executor>(memfd.Release(),
+                                              std::vector<std::string>{path}),
+                   std::move(policy));
+  Result result = sandbox.Run();
+  EXPECT_THAT(result.final_status(), Eq(Result::OK));
+  EXPECT_THAT(result.reason_code(), Eq(0));
+}
+
 TEST(SimpleLandlockTest, NonIdentityMountsRejected) {
   const std::string path = GetTestcaseBinPath("namespace");
   PolicyBuilder policy_builder = CreateLandlockPermissiveTestPolicy(path);

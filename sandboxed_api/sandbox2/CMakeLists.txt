@@ -1550,6 +1550,7 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
   )
   target_link_libraries(sandbox2_landlock_test PRIVATE
     absl::check
+    absl::cleanup
     absl::status
     absl::status_matchers
     absl::strings
@@ -1562,7 +1563,9 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
     sandbox2::global_forkserver
     sandbox2::namespace
     sandbox2::sandbox2
+    sandbox2::util
     sapi::file_base
+    sapi::file_helpers
     sapi::fileops
     sapi::temp_file
     sapi::testing

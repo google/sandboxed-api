@@ -463,7 +463,8 @@ void ForkedProcess::EnforceIsolation(FDCloser proc_self_fd, uid_t uid,
         request_.clone_flags() | CLONE_NEWUSER, Mounts(request_.mount_specs()),
         proc_self_fd.get(), latency_breakdown_,
         /*restrict_networking=*/request_.netns_mode() ==
-            NETNS_MODE_SHARED_PER_FORKSERVER);
+            NETNS_MODE_SHARED_PER_FORKSERVER,
+        execve_fd_.get());
     // EnforceLandlockIsolation() records its own sub-steps with a local
     // stopwatch; lap the shared stopwatch so subsequent steps do not include
     // Landlock isolation time.

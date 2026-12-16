@@ -16,6 +16,7 @@
 
 #include <fcntl.h>
 #include <sys/prctl.h>
+#include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -198,7 +199,12 @@ void AddRulesRecursively(int ruleset_fd, const MountTree* tree,
         ro_ancestor.c_str(), path.c_str(), path.c_str());
   }
 
-  FDCloser fd(open(path.c_str(), O_PATH | O_CLOEXEC));
+  // Pass O_DIRECTORY for directory nodes to trigger follow_automount() on
+  // S_AUTOMOUNT directories (such as virtiofs submounts or autofs). Without
+  // it, O_PATH opens the underlying mountpoint inode, which stays hidden after
+  // the submount attaches.
+  const int open_flags = O_PATH | O_CLOEXEC | (is_dir ? O_DIRECTORY : 0);
+  FDCloser fd(open(path.c_str(), open_flags));
   if (fd.get() < 0 && (errno == ENOENT || errno == EACCES)) {
     SAPI_RAW_PLOG(WARNING,
                   "Ignoring non-existing or unreadable path for landlock: %s",
@@ -251,7 +257,8 @@ void AddRulesRecursively(int ruleset_fd, const MountTree* tree,
 }
 }  // namespace
 
-void EnforceLandlock(const Mounts& mounts, bool restrict_networking) {
+void EnforceLandlock(const Mounts& mounts, bool restrict_networking,
+                     int execve_fd) {
   const int abi_version = GetLandlockAbiVersion();
   SAPI_RAW_PCHECK(abi_version >= 6,
                   "Landlock ABI v6+ is required (detected ABI v%d)",
@@ -288,6 +295,35 @@ void EnforceLandlock(const Mounts& mounts, bool restrict_networking) {
   AddRulesRecursively(ruleset_fd.get(), &mount_tree, "/", "", "",
                       mounts.GetMountSpecs().allow_write_executable(),
                       abi_version);
+
+  if (execve_fd >= 0) {
+    struct stat st;
+    SAPI_RAW_PCHECK(fstat(execve_fd, &st) == 0, "fstat failed for execve_fd");
+    // Only allow regular files so a directory FD never grants subtree access.
+    // execveat() rejects non-regular files regardless.
+    if (S_ISREG(st.st_mode)) {
+      // Bind the rule directly to the execve_fd inode. The executor opens this
+      // FD in its own mount namespace, so a path lookup in the forkserver's
+      // mount namespace can resolve to a different inode (for example, unlinked
+      // or replaced binaries, or separate automounted superblocks such as
+      // virtiofs submounts). The kernel checks both READ_FILE and EXECUTE in
+      // execveat().
+      struct landlock_path_beneath_attr exec_attr = {
+          .allowed_access =
+              LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_EXECUTE,
+          .parent_fd = execve_fd,
+      };
+      if (sandbox2::util::Syscall(__NR_landlock_add_rule, ruleset_fd.get(),
+                                  LANDLOCK_RULE_PATH_BENEATH,
+                                  reinterpret_cast<uintptr_t>(&exec_attr),
+                                  0) != 0) {
+        // Landlock returns EBADFD for internal or non-user-mountable
+        // filesystems (such as memfd) and does not restrict access to them.
+        SAPI_RAW_PCHECK(errno == EBADFD,
+                        "landlock_add_rule failed for execve_fd");
+      }
+    }
+  }
 
   SAPI_RAW_PCHECK(prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) == 0,
                   "prctl PR_SET_NO_NEW_PRIVS failed");

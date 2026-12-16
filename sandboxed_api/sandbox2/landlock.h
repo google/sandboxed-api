@@ -26,6 +26,11 @@ namespace sandbox2 {
 // Starting in Landlock ABI v10, TCP and UDP bind/connect/sendto are blocked
 // when `restrict_networking` is true.
 //
+// When `execve_fd` is non-negative and refers to a regular file, this function
+// also grants read and execute access to that file descriptor's inode. This
+// lets execveat() succeed even when the binary is not in `mounts` or when its
+// path resolves to a different inode in the current mount namespace.
+//
 // Note: Landlock support is experimental and subject to change.
 // Certain file-related syscall families (e.g., access(2), stat(2), chdir(2),
 // flock(2), chmod(2), chown(2), setxattr(2), utime(2), fcntl(2)) are not
@@ -35,7 +40,8 @@ namespace sandbox2 {
 // contents, and thus do not materially expand the sandbox attack surface.
 // Future Landlock ABI versions will support restricting these syscalls, and
 // Sandbox2 will be updated as new kernel features become available.
-void EnforceLandlock(const Mounts& mounts, bool restrict_networking = true);
+void EnforceLandlock(const Mounts& mounts, bool restrict_networking = true,
+                     int execve_fd = -1);
 
 // Returns the kernel Landlock ABI version, or -1 if Landlock is not supported.
 int GetLandlockAbiVersion();

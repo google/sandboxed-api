@@ -263,7 +263,8 @@ void Namespace::UnshareNestedUserNamespace(int proc_self_fd) {
 
 void Namespace::EnforceLandlockIsolation(
     int32_t clone_flags, const Mounts& mounts, int proc_self_fd,
-    SetupLatencyBreakdown& latency_breakdown, bool restrict_networking) {
+    SetupLatencyBreakdown& latency_breakdown, bool restrict_networking,
+    int execve_fd) {
   LatencyStopWatch latency_stop_watch;
   if (clone_flags & CLONE_NEWNET) {
     ActivateLoopbackInterface();
@@ -277,7 +278,7 @@ void Namespace::EnforceLandlockIsolation(
         SetupLatencyBreakdown::kNsInitNestedUserNamespace,
         latency_stop_watch.LapTime());
   }
-  EnforceLandlock(mounts, restrict_networking);
+  EnforceLandlock(mounts, restrict_networking, execve_fd);
   latency_breakdown.SetLatency(SetupLatencyBreakdown::kLandlockEnforcement,
                                latency_stop_watch.LapTime());
   SAPI_RAW_PCHECK(chdir("/") == 0, "changing cwd");

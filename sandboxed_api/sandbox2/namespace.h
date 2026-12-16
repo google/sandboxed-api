@@ -40,11 +40,12 @@ class Namespace final {
   static void InitializeInitialNamespaces(uid_t uid, gid_t gid);
   static void SetupIDMaps(int proc_self_fd, uid_t uid, gid_t gid);
 
-  // Enforces Landlock isolation for the given mounts.
+  // Enforces Landlock isolation for the given mounts and optional `execve_fd`.
   static void EnforceLandlockIsolation(int32_t clone_flags,
                                        const Mounts& mounts, int proc_self_fd,
                                        SetupLatencyBreakdown& latency_breakdown,
-                                       bool restrict_networking = true);
+                                       bool restrict_networking = true,
+                                       int execve_fd = -1);
 
   static void InitializeSharedPidNamespaces();
 
