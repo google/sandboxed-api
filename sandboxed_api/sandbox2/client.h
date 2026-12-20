@@ -76,7 +76,7 @@ class Client {
 
   // Returns the file descriptor that was mapped to the sandboxee using
   // IPC::ReceiveFd(name).
-  int GetMappedFD(const std::string& name);
+  int GetMappedFD(absl::string_view name);
   bool HasMappedFD(const std::string& name) const;
 
   // Registers a LogSink that forwards all logs to the supervisor.

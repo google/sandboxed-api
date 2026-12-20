@@ -456,7 +456,7 @@ void Client::ApplyPolicyAndBecomeTracee() {
   }
 }
 
-int Client::GetMappedFD(const std::string& name) {
+int Client::GetMappedFD(absl::string_view name) {
   auto it = fd_map_.find(name);
   SAPI_RAW_CHECK(it != fd_map_.end(),
                  "mapped fd not found (function called twice?)");
