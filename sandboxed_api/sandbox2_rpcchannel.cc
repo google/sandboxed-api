@@ -127,7 +127,8 @@ absl::StatusOr<FuncRet> Sandbox2RPCChannel::Exchange(uint32_t tag,
   }
   FuncRet ret;
   memcpy(&ret, recv_value.data(), sizeof(FuncRet));
-  if (ret.ret_type != exp_type) {
+  if (ret.ret_type != exp_type &&
+      !(exp_type == v::Type::kFd && ret.ret_type == v::Type::kInt)) {
     LOG(ERROR) << "FuncRet->type != exp_type (" << ret.ret_type
                << " != " << exp_type << ")";
     return absl::UnavailableError("Received TLV has incorrect return type");
@@ -155,7 +156,8 @@ absl::StatusOr<FuncRet> Sandbox2RPCChannel::Return(v::Type exp_type) {
     LOG(ERROR) << "FuncRet->success == false";
     return absl::UnavailableError("Function call failed");
   }
-  if (ret.ret_type != exp_type) {
+  if (ret.ret_type != exp_type &&
+      !(exp_type == v::Type::kFd && ret.ret_type == v::Type::kInt)) {
     LOG(ERROR) << "FuncRet->type != exp_type (" << ret.ret_type
                << " != " << exp_type << ")";
     return absl::UnavailableError("Received TLV has incorrect return type");

@@ -309,6 +309,58 @@ TEST_P(SandboxTest, RestartTransactionSandboxFD) {
               IsOk());
 }
 
+TEST_P(SandboxTest, ReturnFdFromCall) {
+  SumSandbox sandbox(GetDefaultConfig());
+  ASSERT_THAT(sandbox.Init(), IsOk());
+
+  int pipe_fds[2];
+  ASSERT_EQ(pipe(pipe_fds), 0);
+  sapi::file_util::fileops::FDCloser read_end(pipe_fds[0]);
+  v::Fd write_fd(pipe_fds[1]);
+  ASSERT_THAT(sandbox.TransferToSandboxee(&write_fd), IsOk());
+
+  // Returning a valid remote FD transfers a duplicated host FD back.
+  {
+    v::Fd ret_fd;
+    v::Int remote_fd_arg(write_fd.GetRemoteFd());
+    v::Int zero(0);
+    ASSERT_THAT(sandbox.Call("sum", &ret_fd, &remote_fd_arg, &zero), IsOk());
+    EXPECT_EQ(ret_fd.GetRemoteFd(), write_fd.GetRemoteFd());
+    ASSERT_GE(ret_fd.GetValue(), 0);
+    constexpr char kPayload[] = "fd";
+    ASSERT_EQ(write(ret_fd.GetValue(), kPayload, sizeof(kPayload)),
+              static_cast<ssize_t>(sizeof(kPayload)));
+    char buf[sizeof(kPayload)] = {};
+    ASSERT_EQ(read(read_end.get(), buf, sizeof(buf)),
+              static_cast<ssize_t>(sizeof(buf)));
+    EXPECT_STREQ(buf, kPayload);
+  }
+
+  // Returning -1 succeeds without transferring an FD or closing host stdin.
+  {
+    v::Fd ret_fd;
+    v::Int neg_one(-1);
+    v::Int zero(0);
+    ASSERT_THAT(sandbox.Call("sum", &ret_fd, &neg_one, &zero), IsOk());
+    EXPECT_EQ(ret_fd.GetRemoteFd(), -1);
+    EXPECT_EQ(ret_fd.GetValue(), -1);
+  }
+
+  // Passing a v::Fd with an existing local FD (including FD 0) fails instead of
+  // overwriting or closing it.
+  {
+    v::Fd stdin_fd(0);
+    stdin_fd.OwnLocalFd(false);
+    v::Int neg_one(-1);
+    v::Int zero(0);
+    EXPECT_THAT(sandbox.Call("sum", &stdin_fd, &neg_one, &zero),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+    stdin_fd.SetRemoteFd(write_fd.GetRemoteFd());
+    EXPECT_THAT(sandbox.TransferFromSandboxee(&stdin_fd),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+  }
+}
+
 // Make sure we can recover from a dying sandbox.
 TEST_P(SandboxTest, RestartSandboxAfterCrash) {
   SumSandbox sandbox(GetDefaultConfig());

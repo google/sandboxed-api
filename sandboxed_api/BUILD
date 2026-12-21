@@ -252,23 +252,17 @@ cc_test(
 
 cc_library(
     name = "sandbox2_backend",
-    srcs = [
-        "sandbox2_backend.cc",
-        "sandbox2_rpcchannel.cc",
-        "sandbox2_rpcchannel.h",
-    ],
+    srcs = ["sandbox2_backend.cc"],
     hdrs = ["sandbox2_backend.h"],
     copts = sapi_platform_copts(),
     visibility = ["//visibility:public"],
     deps = [
-        ":call",
-        ":config",
         ":embed_file",
         ":embed_toc",
         ":rpcchannel",
+        ":sandbox2_rpcchannel",
         ":sandbox_config",
         ":shared_memory_rpcchannel",
-        ":var_type",
         "//sandboxed_api/sandbox2",
         "//sandboxed_api/sandbox2:buffer",
         "//sandboxed_api/sandbox2:comms",
@@ -278,10 +272,7 @@ cc_library(
         "//sandboxed_api/sandbox2:policy",
         "//sandboxed_api/sandbox2:policybuilder",
         "//sandboxed_api/sandbox2:result",
-        "//sandboxed_api/sandbox2:util",
         "//sandboxed_api/util:file_base",
-        "//sandboxed_api/util:fileops",
-        "//sandboxed_api/util:recursive_mutex",
         "//sandboxed_api/util:runfiles",
         "@abseil-cpp//absl/base:core_headers",
         "@abseil-cpp//absl/base:no_destructor",
@@ -298,7 +289,6 @@ cc_library(
         "@abseil-cpp//absl/strings",
         "@abseil-cpp//absl/synchronization",
         "@abseil-cpp//absl/time",
-        "@abseil-cpp//absl/types:span",
     ],
 )
 

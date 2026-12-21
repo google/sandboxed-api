@@ -78,7 +78,7 @@ absl::Status Fd::TransferFromSandboxee(RPCChannel* rpc_channel) {
   SetFreeRPCChannel(rpc_channel);
   OwnRemoteFd(false);
 
-  if (GetValue()) {
+  if (GetValue() >= 0) {
     return absl::FailedPreconditionError(
         "Cannot transfer FD back: Our FD is already valid");
   }

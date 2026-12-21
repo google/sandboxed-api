@@ -136,12 +136,37 @@ target_link_libraries(sapi_passthrough_backend
   PUBLIC absl::check
 )
 
+# sandboxed_api:sandbox2_rpcchannel
+add_library(sapi_sandbox2_rpcchannel ${SAPI_LIB_TYPE}
+  sandbox2_rpcchannel.cc
+  sandbox2_rpcchannel.h
+)
+add_library(sapi::sandbox2_rpcchannel ALIAS sapi_sandbox2_rpcchannel)
+target_link_libraries(sapi_sandbox2_rpcchannel
+  PRIVATE absl::log
+          absl::status_macros
+          absl::strings
+          sapi::base
+          sapi::config
+          sapi::fileops
+          sandbox2::comms
+          sandbox2::util
+  PUBLIC absl::any_invocable
+         absl::core_headers
+         absl::span
+         absl::status
+         absl::statusor
+         absl::synchronization
+         sapi::call
+         sapi::recursive_mutex
+         sapi::rpcchannel
+         sapi::var_type
+)
+
 # sandboxed_api:sandbox2_backend
 add_library(sapi_sandbox2_backend ${SAPI_LIB_TYPE}
   sandbox2_backend.cc
   sandbox2_backend.h
-  sandbox2_rpcchannel.cc
-  sandbox2_rpcchannel.h
 )
 add_library(sapi::sandbox2_backend ALIAS sapi_sandbox2_backend)
 target_link_libraries(sapi_sandbox2_backend
@@ -157,21 +182,17 @@ target_link_libraries(sapi_sandbox2_backend
           absl::status_macros
           absl::statusor
           absl::strings
-          absl::span
           absl::synchronization
           absl::time
           sapi::base
-          sapi::call
-          sapi::config
           sapi::embed_file
           sapi::file_base
           sapi::embed_toc
-          sapi::fileops
           sapi::runfiles
           sapi::rpcchannel
+          sapi::sandbox2_rpcchannel
           sapi::sandbox_config
           sapi::shared_memory_rpcchannel
-          sapi::var_type
           sandbox2::buffer
           sandbox2::comms
           sandbox2::executor
@@ -181,9 +202,7 @@ target_link_libraries(sapi_sandbox2_backend
           sandbox2::policybuilder
           sandbox2::result
           sandbox2::sandbox2
-          sandbox2::util
   PUBLIC absl::check
-         sapi::recursive_mutex
 )
 
 # sandboxed_api:sapi

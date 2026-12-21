@@ -66,7 +66,7 @@ class GenericPtr : public IntBase<uintptr_t> {
 class Fd : public Int {
  public:
   Type GetType() const override { return Type::kFd; }
-  explicit Fd(int val) { SetValue(val); }
+  explicit Fd(int val = -1) { SetValue(val); }
   ~Fd() override;
 
   // Getter and setter of remote file descriptor.

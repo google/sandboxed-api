@@ -188,21 +188,30 @@ absl::Status SandboxBase::Call(
   rfcall.ret_type = ret->GetType();
   rfcall.ret_size = ret->GetSize();
 
+  if (rfcall.ret_type == v::Type::kFd &&
+      static_cast<v::Fd*>(ret)->GetValue() >= 0) {
+    return absl::FailedPreconditionError(
+        "Cannot receive FD return: Local FD is already valid");
+  }
+
   // Call & receive data.
   FuncRet fret;
   ABSL_RETURN_IF_ERROR(
       rpc_channel()->Call(rfcall, comms::kMsgCall, &fret, rfcall.ret_type));
 
-  if (fret.ret_type == v::Type::kFloat) {
+  if (rfcall.ret_type == v::Type::kFd) {
+    auto* fd = static_cast<v::Fd*>(ret);
+    int remote_fd = static_cast<int>(fret.int_val);
+    fd->SetRemoteFd(remote_fd);
+    if (remote_fd >= 0) {
+      ABSL_RETURN_IF_ERROR(TransferFromSandboxee(ret));
+    }
+  } else if (fret.ret_type == v::Type::kFloat) {
     memcpy(ret->GetLocal(), &fret.float_val,
            std::min(ret->GetSize(), sizeof(fret.float_val)));
   } else if (ret->GetSize() != 0) {
     memcpy(ret->GetLocal(), &fret.int_val,
            std::min(ret->GetSize(), sizeof(fret.int_val)));
-  }
-
-  if (rfcall.ret_type == v::Type::kFd) {
-    ABSL_RETURN_IF_ERROR(TransferFromSandboxee(ret));
   }
 
   // Synchronize all pointers after the call if it's needed.

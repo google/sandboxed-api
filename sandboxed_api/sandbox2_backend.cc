@@ -19,6 +19,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <string>
@@ -367,7 +368,7 @@ absl::Status Sandbox2Backend::Init() {
   std::unique_ptr<RPCChannel> rpc_channel =
       std::make_unique<Sandbox2RPCChannel>(comms, pid);
   if (use_shared_memory) {
-    uint64_t remote_base_address;
+    uint64_t remote_base_address = 0;
     if (!comms->RecvUint64(&remote_base_address)) {
       s2->Kill();
       sandbox2::Result result = s2->AwaitResult();
@@ -375,9 +376,18 @@ absl::Status Sandbox2Backend::Init() {
           absl::StrCat("Could not receive remote_base_address from sandboxee: ",
                        result.ToString()));
     }
+    if (remote_base_address == 0 ||
+        remote_base_address > std::numeric_limits<uintptr_t>::max() -
+                                  shared_memory_mapping->size()) {
+      s2->Kill();
+      sandbox2::Result result = s2->AwaitResult();
+      return absl::UnavailableError(absl::StrCat(
+          "Invalid remote_base_address from sandboxee: 0x",
+          absl::Hex(remote_base_address), ", result: ", result.ToString()));
+    }
     void* shared_memory_local_ptr = shared_memory_mapping->data();
     auto shared_memory_remote_ptr =
-        reinterpret_cast<void*>(remote_base_address);
+        reinterpret_cast<void*>(static_cast<uintptr_t>(remote_base_address));
     rpc_channel = std::make_unique<SharedMemoryRPCChannel>(
         std::move(rpc_channel), shared_memory_mapping->size(),
         shared_memory_local_ptr, shared_memory_remote_ptr);
