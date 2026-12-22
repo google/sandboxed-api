@@ -15,12 +15,13 @@
 #ifndef SANDBOXED_API_FUNCTION_CALL_HELPER_H_
 #define SANDBOXED_API_FUNCTION_CALL_HELPER_H_
 
+#include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <list>
 #include <type_traits>
-#include <utility>
 #include <vector>
 
 #include "absl/log/check.h"
@@ -50,8 +51,10 @@ class FunctionCallPreparer {
         // reference to both. This way we are able to update the content of the
         // LenValueStruct (when the sandboxee modifies the protobuf).
         // This will also make sure that the protobuf is freed afterwards.
+        const bool read_only =
+            (call.arg_flags[i] & FuncCall::kArgFlagReadOnly) != 0;
         arg_values_[i] = GetDeserializedProto(
-            reinterpret_cast<LenValStruct*>(call.args[i].arg_int));
+            reinterpret_cast<LenValStruct*>(call.args[i].arg_int), read_only);
       } else if (call.arg_type[i] == v::Type::kFloat) {
         arg_values_[i] = reinterpret_cast<const void*>(&call.args[i].arg_float);
       } else {
@@ -62,23 +65,28 @@ class FunctionCallPreparer {
   }
 
   virtual ~FunctionCallPreparer() {
-    for (auto& [lvs, proto] : protos_to_be_destroyed_) {
-      // There is no way to figure out whether the protobuf structure has
-      // changed or not, so we always serialize the protobuf again and replace
-      // the LenValStruct content.
-      std::vector<uint8_t> serialized = SerializeProto(*proto).value();
-      // Reallocate the LV memory to match its length.
-      if (lvs->size != serialized.size()) {
-        void* newdata = realloc(lvs->data, serialized.size());
-        if (!newdata) {
-          LOG(FATAL) << "Failed to reallocate protobuf buffer (size="
-                     << serialized.size() << ")";
+    for (auto& state : protos_to_be_destroyed_) {
+      if (!state.read_only) {
+        // There is no way to figure out whether the protobuf structure has
+        // changed or not, so we always serialize the protobuf again and replace
+        // the LenValStruct content.
+        std::vector<uint8_t> serialized = SerializeProto(*state.proto).value();
+        // Reallocate the LV memory to match its length.
+        if (state.lvs->size != serialized.size()) {
+          void* newdata =
+              realloc(state.lvs->data, std::max<size_t>(serialized.size(), 1));
+          if (!newdata) {
+            LOG(FATAL) << "Failed to reallocate protobuf buffer (size="
+                       << serialized.size() << ")";
+          }
+          state.lvs->size = serialized.size();
+          state.lvs->data = newdata;
         }
-        lvs->size = serialized.size();
-        lvs->data = newdata;
+        if (!serialized.empty()) {
+          memcpy(state.lvs->data, serialized.data(), serialized.size());
+        }
       }
-      memcpy(lvs->data, serialized.data(), serialized.size());
-      delete proto;
+      delete state.proto;
     }
   }
 
@@ -105,8 +113,15 @@ class FunctionCallPreparer {
   }
 
  private:
+  struct ProtoArgState {
+    LenValStruct* lvs;
+    google::protobuf::MessageLite* proto;
+    bool read_only;
+  };
+
   // Deserializes the protobuf argument.
-  google::protobuf::MessageLite** GetDeserializedProto(LenValStruct* src) {
+  google::protobuf::MessageLite** GetDeserializedProto(LenValStruct* src,
+                                             bool read_only) {
     ProtoArg proto_arg;
     if (!proto_arg.ParseFromArray(src->data, src->size)) {
       LOG(FATAL) << "Unable to parse ProtoArg.";
@@ -124,15 +139,14 @@ class FunctionCallPreparer {
       LOG(FATAL) << "Unable to deserialized proto for "
                  << proto_arg.full_name();
     }
-    protos_to_be_destroyed_.push_back({src, deserialized_proto});
-    return &protos_to_be_destroyed_.back().second;
+    protos_to_be_destroyed_.push_back({src, deserialized_proto, read_only});
+    return &protos_to_be_destroyed_.back().proto;
   }
 
   // Use list instead of vector to preserve references even with modifications.
-  // Contains pairs of lenval message pointer -> deserialized message
+  // Contains entries mapping lenval message pointer -> deserialized message
   // so that we can serialize the argument again after the function call.
-  std::list<std::pair<LenValStruct*, google::protobuf::MessageLite*>>
-      protos_to_be_destroyed_;
+  std::list<ProtoArgState> protos_to_be_destroyed_;
   const void* arg_values_[FuncCall::kArgsMax];
   v::Type arg_type_[FuncCall::kArgsMax];
   size_t argc_;

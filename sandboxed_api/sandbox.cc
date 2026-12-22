@@ -152,6 +152,9 @@ absl::Status SandboxBase::Call(
         rfcall.aux_type[i] = pvar->GetType();
         rfcall.aux_size[i] = pvar->GetSize();
       }
+      if (parg->GetSyncType() == v::Ptr::kSyncBefore) {
+        rfcall.arg_flags[i] |= FuncCall::kArgFlagReadOnly;
+      }
 
       // Synchronize all pointers before the call if it's needed.
       ABSL_RETURN_IF_ERROR(SynchronizePtrBefore(parg));

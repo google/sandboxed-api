@@ -931,6 +931,39 @@ TEST_P(SandboxTest, ProtoExplicitFreeClearsRemotePointer) {
   EXPECT_THAT(sapi_proto.GetRemote(), IsNull());
 }
 
+TEST_P(SandboxTest, ProtoPtrBeforeSkipsSandboxeeReserialization) {
+  StringopSandbox sandbox(GetDefaultConfig());
+  ASSERT_THAT(sandbox.Init(), IsOk());
+  StringopApi api(&sandbox);
+
+  // PtrBefore: sandboxee runs pb_duplicate_string, but FunctionCallPreparer
+  // skips re-serializing back into LenValStruct, so manual
+  // TransferFromSandboxee still sees the original input payload rather than the
+  // duplicated output.
+  stringop::StringDuplication dup;
+  dup.set_input("ReadOnlyInput");
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      auto proto_before,
+      v::Proto<stringop::StringDuplication>::FromMessage(dup));
+  ASSERT_THAT(api.pb_duplicate_string(proto_before.PtrBefore()),
+              IsOkAndHolds(1));
+  ASSERT_THAT(sandbox.TransferFromSandboxee(&proto_before), IsOk());
+  SAPI_ASSERT_OK_AND_ASSIGN(auto read_back, proto_before.GetMessage());
+  EXPECT_THAT(read_back.input(), Eq("ReadOnlyInput"));
+  EXPECT_FALSE(read_back.has_output());
+
+  // PtrNone (with manual Allocate/TransferTo/TransferFrom) must NOT set
+  // kArgFlagReadOnly so the sandboxee still serializes the updated output.
+  SAPI_ASSERT_OK_AND_ASSIGN(
+      auto proto_none, v::Proto<stringop::StringDuplication>::FromMessage(dup));
+  ASSERT_THAT(sandbox.Allocate(&proto_none, /*automatic_free=*/true), IsOk());
+  ASSERT_THAT(sandbox.TransferToSandboxee(&proto_none), IsOk());
+  ASSERT_THAT(api.pb_duplicate_string(proto_none.PtrNone()), IsOkAndHolds(1));
+  ASSERT_THAT(sandbox.TransferFromSandboxee(&proto_none), IsOk());
+  SAPI_ASSERT_OK_AND_ASSIGN(auto none_out, proto_none.GetMessage());
+  EXPECT_THAT(none_out.output(), Eq("ReadOnlyInputReadOnlyInput"));
+}
+
 TEST_P(SandboxTest, MapFd) {
   sapi::file_util::fileops::FDCloser dev_null(open("/dev/null", O_WRONLY));
   ASSERT_NE(dev_null.get(), -1);

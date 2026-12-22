@@ -69,6 +69,11 @@ struct FuncCall {
     kArgsMax = 16,
   };
 
+  // Per-argument bitmask flags for pointer arguments (`arg_flags[i]`).
+  // Set when the host passed a `PtrBefore()` pointer and will not read the
+  // pointee back after the call.
+  static constexpr uint8_t kArgFlagReadOnly = 1 << 0;
+
   // Function to be called.
   char func[kFuncNameMax];
   // Return type.
@@ -92,10 +97,12 @@ struct FuncCall {
   v::Type aux_type[kArgsMax];
   // Size of the auxiliary data (e.g. a structure the pointer points to).
   size_t aux_size[kArgsMax];
+  // Per-argument flags (bitmask of `kArgFlag*`).
+  uint8_t arg_flags[kArgsMax];
 };
 
 // The host sends the whole `FuncCall` to the sandboxee with every call, and
-// each argument slot adds 40 bytes on x86-64 and AArch64 (928 bytes in total
+// each argument slot adds 41 bytes on x86-64 and AArch64 (944 bytes in total
 // for 16 slots). If a larger `kArgsMax` needs more than 1 KiB, send only the
 // used argument slots instead.
 static_assert(sizeof(FuncCall) <= 1024, "FuncCall is sent with every call");
