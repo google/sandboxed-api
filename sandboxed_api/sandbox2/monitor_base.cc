@@ -550,6 +550,13 @@ bool MonitorBase::ShouldCollectStackTrace(Result::StatusEnum status) const {
     case Result::TIMEOUT:
       return policy_->collect_stacktrace_on_timeout_;
     case Result::SIGNALED:
+      // SIGKILL is typically delivered externally (e.g., kernel OOM killer)
+      // rather than by an in-process crash, and spawning a libunwind sandbox
+      // during PTRACE_EVENT_EXIT pins the victim's address space under OOM
+      // pressure.
+      if (result_.reason_code() == SIGKILL) {
+        return policy_->collect_stacktrace_on_kill_;
+      }
       return policy_->collect_stacktrace_on_signal_;
     case Result::VIOLATION:
       return policy_->collect_stacktrace_on_violation_;

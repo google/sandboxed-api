@@ -308,7 +308,7 @@ add_library(sandbox2_executor ${SAPI_LIB_TYPE}
 )
 add_library(sandbox2::executor ALIAS sandbox2_executor)
 target_link_libraries(sandbox2_executor
-  PRIVATE absl::core_headers
+  PRIVATE absl::cleanup
           absl::status
           sandbox2::forkserver_proto
           sandbox2::ipc
@@ -1293,6 +1293,7 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
   )
   target_link_libraries(sandbox2_sandbox2_test PRIVATE
     absl::check
+    absl::cleanup
     absl::log_severity
     absl::log
     absl::log_globals
@@ -1316,6 +1317,7 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
     sandbox2::sandbox2
     sapi::file_base
     sapi::file_helpers
+    sapi::fileops
     sapi::temp_file
     sapi::testing
     sapi::test_main
@@ -1401,7 +1403,9 @@ if(BUILD_TESTING AND SAPI_BUILD_TESTING)
     sandbox2::allowlists_all_syscalls
     sandbox2::allowlists_enable_landlock
     sandbox2::allowlists_namespaces
+    sandbox2::comms
     sandbox2::flags
+    sandbox2::fork_client
     sandbox2::global_forkserver
     sandbox2::namespace
     sandbox2::sandbox2

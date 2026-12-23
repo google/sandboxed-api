@@ -136,8 +136,8 @@ class Executor final {
       bool allow_speculation = false,
       MonitorType type = FORKSERVER_MONITOR_PTRACE);
 
-  // Whether the Executor has been started yet
-  bool started_ = false;
+  // Whether StartSubProcess() has already been attempted on this Executor.
+  bool start_attempted_ = false;
 
   // If this executor is running the libunwind sandbox for a process,
   // this variable will hold the PID of the process. Otherwise it is zero.

@@ -26,6 +26,7 @@
 #include <string>
 #include <vector>
 
+#include "absl/cleanup/cleanup.h"
 #include "absl/log/check.h"
 #include "absl/log/log.h"
 #include "absl/status/status.h"
@@ -51,10 +52,15 @@ std::vector<std::string> Executor::CopyEnviron() {
 absl::StatusOr<SandboxeeProcess> Executor::StartSubProcess(
     int32_t clone_flags, const Namespace* ns, bool allow_speculation,
     MonitorType type) {
-  if (started_) {
+  if (start_attempted_) {
     return absl::FailedPreconditionError(
         "This executor has already been started");
   }
+  start_attempted_ = true;
+  absl::Cleanup close_owned_fds = [this] {
+    client_comms_fd_.Close();
+    exec_fd_.Close();
+  };
 
   if (!path_.empty()) {
     exec_fd_ = file_util::fileops::FDCloser(open(path_.c_str(), O_PATH));
@@ -133,11 +139,6 @@ absl::StatusOr<SandboxeeProcess> Executor::StartSubProcess(
   if (process.main_pid == -1) {
     return absl::InternalError("Failed to start sandboxee process");
   }
-
-  started_ = true;
-
-  client_comms_fd_.Close();
-  exec_fd_.Close();
 
   VLOG(1) << "StartSubProcess returned with: " << process.main_pid;
   return process;

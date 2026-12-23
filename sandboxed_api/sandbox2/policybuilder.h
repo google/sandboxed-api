@@ -1000,8 +1000,8 @@ class PolicyBuilder final {
   // NOTE: This is enabled by default.
   PolicyBuilder& CollectStacktracesOnViolation(bool enable);
 
-  // Enables/disables stack trace collection on signals (e.g. crashes / killed
-  // from a signal).
+  // Enables/disables stack trace collection on non-SIGKILL fatal signals (e.g.
+  // crashes). SIGKILL is governed by CollectStacktracesOnKill().
   //
   // NOTE: This is enabled by default.
   PolicyBuilder& CollectStacktracesOnSignal(bool enable);
@@ -1011,8 +1011,10 @@ class PolicyBuilder final {
   // NOTE: This is enabled by default.
   PolicyBuilder& CollectStacktracesOnTimeout(bool enable);
 
-  // Enables/disables stack trace collection on getting killed by the sandbox
-  // monitor or the user.
+  // Enables/disables stack trace collection when the sandboxee is killed with
+  // SIGKILL (by the sandbox monitor, Sandbox2::Kill(), or an external sender
+  // such as the kernel OOM killer; external SIGKILL collection is only
+  // supported with the ptrace monitor, not the unotify monitor).
   //
   // NOTE: This is disabled by default.
   PolicyBuilder& CollectStacktracesOnKill(bool enable);

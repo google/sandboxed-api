@@ -34,6 +34,7 @@
 #include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include "absl/base/log_severity.h"
+#include "absl/cleanup/cleanup.h"
 #include "absl/flags/flag.h"
 #include "absl/log/check.h"
 #include "absl/log/globals.h"
@@ -64,6 +65,7 @@
 #include "sandboxed_api/sandbox2/util.h"
 #include "sandboxed_api/testing.h"
 #include "sandboxed_api/util/file_helpers.h"
+#include "sandboxed_api/util/fileops.h"
 #include "sandboxed_api/util/path.h"
 #include "sandboxed_api/util/temp_file.h"
 #include "sandboxed_api/util/thread.h"
@@ -430,6 +432,104 @@ TEST(Sandbox2Test, CustomForkserverCanStartOnlyOnce) {
   fork_client.reset();
   fork_client = fork_executor->StartForkServer();
   EXPECT_THAT(fork_client.get(), Eq(nullptr));
+}
+
+TEST(Sandbox2Test, StartForkServerClosesOwnedFdsAndPreventsReuse) {
+  // Disable the global forkserver so GlobalForkClient::SendRequest() returns
+  // main_pid == -1, exercising StartSubProcess()'s failure path while owning
+  // both `exec_fd_` and `client_comms_fd_`.
+  const GlobalForkserverStartModeSet saved_mode =
+      absl::GetFlag(FLAGS_sandbox2_forkserver_start_mode);
+  const bool was_started = GlobalForkClient::IsStarted();
+  absl::Cleanup restore_forkserver = [saved_mode, was_started]() {
+    absl::SetFlag(&FLAGS_sandbox2_forkserver_start_mode, saved_mode);
+    if (was_started) {
+      GlobalForkClient::EnsureStarted();
+    }
+  };
+  absl::SetFlag(&FLAGS_sandbox2_forkserver_start_mode,
+                GlobalForkserverStartModeSet());
+  GlobalForkClient::Shutdown();
+
+  // Failed StartSubProcess closes its owned `exec_fd_` before returning (while
+  // `executor` is still alive) and marks `started_` so a second
+  // StartForkServer() call fails with FailedPreconditionError instead of
+  // attempting to reuse closed FDs.
+  {
+    int pipe_fds[2];
+    ASSERT_EQ(pipe(pipe_fds), 0);
+    sapi::file_util::fileops::FDCloser read_end(pipe_fds[0]);
+    Executor executor(pipe_fds[1], std::vector<std::string>{"pipe_exec"});
+    EXPECT_THAT(executor.StartForkServer(), Eq(nullptr));
+
+    struct pollfd pfd = {.fd = read_end.get(), .events = POLLIN};
+    ASSERT_EQ(TEMP_FAILURE_RETRY(poll(&pfd, 1, /*timeout=*/0)), 1);
+    EXPECT_NE(pfd.revents & POLLHUP, 0);
+
+    absl::ScopedMockLog log;
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, testing::_,
+                         HasSubstr("This executor has already been started")));
+    log.StartCapturingLogs();
+    EXPECT_THAT(executor.StartForkServer(), Eq(nullptr));
+  }
+
+  // Failed StartSubProcess also closes its owned `client_comms_fd_` immediately
+  // (while `sandbox` is still alive), so Sandbox2::comms() observes POLLHUP.
+  {
+    int pipe_fds[2];
+    ASSERT_EQ(pipe(pipe_fds), 0);
+    sapi::file_util::fileops::FDCloser read_end(pipe_fds[0]);
+    auto executor = std::make_unique<Executor>(
+        pipe_fds[1], std::vector<std::string>{"pipe_exec"});
+    SAPI_ASSERT_OK_AND_ASSIGN(
+        auto policy, CreateDefaultPermissiveTestPolicy(
+                         GetTestSourcePath("sandbox2/testcases/minimal"))
+                         .TryBuild());
+    Sandbox2 sandbox(std::move(executor), std::move(policy));
+    Result result = sandbox.Run();
+    EXPECT_THAT(result.final_status(), Eq(Result::SETUP_ERROR));
+    EXPECT_THAT(result.reason_code(), Eq(Result::FAILED_SUBPROCESS));
+
+    struct pollfd exec_pfd = {.fd = read_end.get(), .events = POLLIN};
+    ASSERT_EQ(TEMP_FAILURE_RETRY(poll(&exec_pfd, 1, /*timeout=*/0)), 1);
+    EXPECT_NE(exec_pfd.revents & POLLHUP, 0);
+
+    struct pollfd comms_pfd = {.fd = sandbox.comms()->GetConnectionFD(),
+                               .events = POLLIN};
+    ASSERT_EQ(TEMP_FAILURE_RETRY(poll(&comms_pfd, 1, /*timeout=*/0)), 1);
+    EXPECT_NE(comms_pfd.revents & POLLHUP, 0);
+  }
+
+  // Early `open(path_, O_PATH)` failure obeys the same single-shot and
+  // immediate `client_comms_fd_` close invariant.
+  {
+    constexpr absl::string_view kMissingPath =
+        "/nonexistent/sandbox2_missing_binary";
+    Executor fork_executor(kMissingPath,
+                           std::vector<std::string>{std::string(kMissingPath)});
+    EXPECT_THAT(fork_executor.StartForkServer(), Eq(nullptr));
+    absl::ScopedMockLog log;
+    EXPECT_CALL(log, Log(absl::LogSeverity::kError, testing::_,
+                         HasSubstr("This executor has already been started")));
+    log.StartCapturingLogs();
+    EXPECT_THAT(fork_executor.StartForkServer(), Eq(nullptr));
+
+    auto sandbox_executor = std::make_unique<Executor>(
+        kMissingPath, std::vector<std::string>{std::string(kMissingPath)});
+    SAPI_ASSERT_OK_AND_ASSIGN(
+        auto policy, CreateDefaultPermissiveTestPolicy(
+                         GetTestSourcePath("sandbox2/testcases/minimal"))
+                         .TryBuild());
+    Sandbox2 sandbox(std::move(sandbox_executor), std::move(policy));
+    Result result = sandbox.Run();
+    EXPECT_THAT(result.final_status(), Eq(Result::SETUP_ERROR));
+    EXPECT_THAT(result.reason_code(), Eq(Result::FAILED_SUBPROCESS));
+
+    struct pollfd comms_pfd = {.fd = sandbox.comms()->GetConnectionFD(),
+                               .events = POLLIN};
+    ASSERT_EQ(TEMP_FAILURE_RETRY(poll(&comms_pfd, 1, /*timeout=*/0)), 1);
+    EXPECT_NE(comms_pfd.revents & POLLHUP, 0);
+  }
 }
 
 TEST_P(Sandbox2Test, CustomForkserverWorks) {

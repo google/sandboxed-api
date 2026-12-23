@@ -14,9 +14,12 @@
 
 #include "sandboxed_api/sandbox2/stack_trace.h"
 
+#include <limits.h>
+#include <signal.h>
 #include <sys/types.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -34,13 +37,17 @@
 #include "absl/log/scoped_mock_log.h"
 #include "absl/status/status.h"
 #include "absl/status/status_macros.h"
+#include "absl/status/status_matchers.h"
 #include "absl/strings/str_cat.h"
+#include "absl/time/clock.h"
 #include "absl/time/time.h"
 #include "sandboxed_api/sandbox2/allowlists/all_syscalls.h"
 #include "sandboxed_api/sandbox2/allowlists/enable_landlock.h"
 #include "sandboxed_api/sandbox2/allowlists/map_exec.h"
 #include "sandboxed_api/sandbox2/allowlists/namespaces.h"
+#include "sandboxed_api/sandbox2/comms.h"
 #include "sandboxed_api/sandbox2/executor.h"
+#include "sandboxed_api/sandbox2/fork_client.h"
 #include "sandboxed_api/sandbox2/global_forkclient.h"
 #include "sandboxed_api/sandbox2/landlock.h"
 #include "sandboxed_api/sandbox2/notify.h"
@@ -70,6 +77,10 @@ class StackTraceTestPeer {
       policy = PolicyBuilder().CollectStacktracesOnSignal(false).BuildOrDie();
       crash_unwind_ = false;
     }
+    if (fail_unwind_fork_client_ != nullptr) {
+      executor = std::make_unique<Executor>(fail_unwind_fork_client_);
+      fail_unwind_fork_client_ = nullptr;
+    }
     return old_spawn_fn_(std::move(executor), std::move(policy));
   }
   void ReplaceSpawnFn() {
@@ -79,11 +90,19 @@ class StackTraceTestPeer {
       return GetInstance().SpawnFn(std::move(executor), std::move(policy));
     };
   }
-  void RestoreSpawnFn() { SandboxPeer::spawn_fn_ = old_spawn_fn_; }
+  void RestoreSpawnFn() {
+    crash_unwind_ = false;
+    fail_unwind_fork_client_ = nullptr;
+    SandboxPeer::spawn_fn_ = old_spawn_fn_;
+  }
   void CrashNextUnwind() { crash_unwind_ = true; }
+  void FailNextUnwindStart(ForkClient* fork_client) {
+    fail_unwind_fork_client_ = fork_client;
+  }
 
  private:
   SandboxPeer::SpawnFn old_spawn_fn_;
+  ForkClient* fail_unwind_fork_client_ = nullptr;
   bool crash_unwind_ = false;
 };
 
@@ -97,6 +116,9 @@ struct ScopedSpawnOverride {
 
   void CrashNextUnwind() {
     StackTraceTestPeer::GetInstance().CrashNextUnwind();
+  }
+  void FailNextUnwindStart(ForkClient* fork_client) {
+    StackTraceTestPeer::GetInstance().FailNextUnwindStart(fork_client);
   }
 };
 
@@ -556,6 +578,142 @@ TEST(StackTraceTest, UnsandboxedStackTraceRecursiveLib) {
                              Contains(StartsWith("LibCallCallback")),
                              Contains(StartsWith("LibRecurseA")),
                              Contains(StartsWith("LibRecurseB")))));
+}
+
+TEST_F(StackTraceStandaloneTest, FailedLibunwindSubprocessDoesNotDeadlock) {
+  SymbolizationWorksCommon({});
+  Comms dead_comms(-1);
+  ForkClient dead_fork_client(/*pid=*/1, &dead_comms);
+  ScopedSpawnOverride spawn_override;
+  spawn_override.FailNextUnwindStart(&dead_fork_client);
+
+  absl::ScopedMockLog log;
+  EXPECT_CALL(log, Log(absl::LogSeverity::kError, _,
+                       AllOf(HasSubstr("Starting sandboxed subprocess failed"),
+                             HasSubstr("Failed to start sandboxee process"))));
+  EXPECT_CALL(log, Log(absl::LogSeverity::kInfo, _,
+                       StartsWith("Libunwind execution status: SETUP_ERROR")));
+
+  const std::string path = GetTestSourcePath("sandbox2/testcases/symbolize");
+  std::vector<std::string> args = {path, absl::StrCat(1), absl::StrCat(1)};
+  PolicyBuilder builder = CreateDefaultPermissiveTestPolicy(path);
+  SAPI_ASSERT_OK_AND_ASSIGN(auto policy, builder.TryBuild());
+
+  Sandbox2 s2(std::make_unique<Executor>(path, args), std::move(policy));
+  log.StartCapturingLogs();
+  ASSERT_TRUE(s2.RunAsync());
+  Result result = s2.AwaitResult();
+  EXPECT_THAT(result.final_status(), Eq(Result::SIGNALED));
+  EXPECT_THAT(result.reason_code(), Eq(SIGSEGV));
+  EXPECT_THAT(result.stack_trace(), IsEmpty());
+}
+
+TEST(StackTraceTest, ExternalSigkillRespectsCollectStacktracesOnKill) {
+  const std::string path = GetTestSourcePath("sandbox2/testcases/symbolize");
+  // testno = 4 (SleepForXSeconds) blocks in sleep() while we deliver external
+  // signals directly to the sandboxee PID (bypassing Sandbox2::Kill(),
+  // matching a kernel OOM SIGKILL).
+  std::vector<std::string> args = {path, absl::StrCat(4), absl::StrCat(1)};
+  char resolved_path[PATH_MAX];
+  ASSERT_NE(realpath(path.c_str(), resolved_path), nullptr);
+  const std::string expected_prog = file_util::fileops::Basename(resolved_path);
+  auto wait_until_symbolize_sleeping = [&expected_prog](pid_t pid) {
+    const absl::Time deadline = absl::Now() + absl::Seconds(5);
+    while (util::GetProgName(pid) != expected_prog && absl::Now() < deadline) {
+      absl::SleepFor(absl::Milliseconds(10));
+    }
+    ASSERT_THAT(util::GetProgName(pid), Eq(expected_prog));
+    absl::SleepFor(absl::Seconds(1));
+  };
+
+  // Default policy skips launching libunwind on external SIGKILL.
+  {
+    absl::ScopedMockLog log;
+    EXPECT_CALL(log, Log(_, _, StartsWith("Libunwind execution status:")))
+        .Times(0);
+    PolicyBuilder builder = CreateDefaultPermissiveTestPolicy(path);
+    SAPI_ASSERT_OK_AND_ASSIGN(auto policy, builder.TryBuild());
+    Sandbox2 s2(std::make_unique<Executor>(path, args), std::move(policy));
+    log.StartCapturingLogs();
+    ASSERT_TRUE(s2.RunAsync());
+    ASSERT_NO_FATAL_FAILURE(wait_until_symbolize_sleeping(s2.pid()));
+    ASSERT_EQ(kill(s2.pid(), SIGKILL), 0);
+    Result result = s2.AwaitResult();
+    EXPECT_THAT(result.final_status(), Eq(Result::SIGNALED));
+    EXPECT_THAT(result.reason_code(), Eq(SIGKILL));
+    EXPECT_THAT(result.stack_trace(), IsEmpty());
+  }
+
+  // Default policy with CollectAllThreadsStacktrace(true) also skips unwinding
+  // and leaves thread_stack_traces() empty on external SIGKILL.
+  {
+    absl::ScopedMockLog log;
+    EXPECT_CALL(log, Log(_, _, StartsWith("Libunwind execution status:")))
+        .Times(0);
+    PolicyBuilder builder = CreateDefaultPermissiveTestPolicy(path);
+    builder.CollectAllThreadsStacktrace(true);
+    SAPI_ASSERT_OK_AND_ASSIGN(auto policy, builder.TryBuild());
+    Sandbox2 s2(std::make_unique<Executor>(path, args), std::move(policy));
+    log.StartCapturingLogs();
+    ASSERT_TRUE(s2.RunAsync());
+    ASSERT_NO_FATAL_FAILURE(wait_until_symbolize_sleeping(s2.pid()));
+    ASSERT_EQ(kill(s2.pid(), SIGKILL), 0);
+    Result result = s2.AwaitResult();
+    EXPECT_THAT(result.final_status(), Eq(Result::SIGNALED));
+    EXPECT_THAT(result.reason_code(), Eq(SIGKILL));
+    EXPECT_THAT(result.stack_trace(), IsEmpty());
+    EXPECT_THAT(result.thread_stack_traces(), IsEmpty());
+  }
+
+  // CollectStacktracesOnKill(true) opts into unwinding external SIGKILL under
+  // PtraceMonitor even when CollectStacktracesOnSignal(false) is set.
+  {
+    PolicyBuilder builder = CreateDefaultPermissiveTestPolicy(path);
+    builder.CollectStacktracesOnSignal(false);
+    builder.CollectStacktracesOnKill(true);
+    SAPI_ASSERT_OK_AND_ASSIGN(auto policy, builder.TryBuild());
+    Sandbox2 s2(std::make_unique<Executor>(path, args), std::move(policy));
+    ASSERT_TRUE(s2.RunAsync());
+    ASSERT_NO_FATAL_FAILURE(wait_until_symbolize_sleeping(s2.pid()));
+    ASSERT_EQ(kill(s2.pid(), SIGKILL), 0);
+    Result result = s2.AwaitResult();
+    EXPECT_THAT(result.final_status(), Eq(Result::SIGNALED));
+    EXPECT_THAT(result.reason_code(), Eq(SIGKILL));
+    EXPECT_THAT(result.stack_trace(), Contains(StartsWith("SleepForXSeconds")));
+  }
+
+  // Non-SIGKILL fatal signals (e.g., SIGTERM) still collect a stack trace under
+  // the default policy (governed by CollectStacktracesOnSignal).
+  {
+    PolicyBuilder builder = CreateDefaultPermissiveTestPolicy(path);
+    SAPI_ASSERT_OK_AND_ASSIGN(auto policy, builder.TryBuild());
+    Sandbox2 s2(std::make_unique<Executor>(path, args), std::move(policy));
+    ASSERT_TRUE(s2.RunAsync());
+    ASSERT_NO_FATAL_FAILURE(wait_until_symbolize_sleeping(s2.pid()));
+    ASSERT_EQ(kill(s2.pid(), SIGTERM), 0);
+    Result result = s2.AwaitResult();
+    EXPECT_THAT(result.final_status(), Eq(Result::SIGNALED));
+    EXPECT_THAT(result.reason_code(), Eq(SIGTERM));
+    EXPECT_THAT(result.stack_trace(), Contains(StartsWith("SleepForXSeconds")));
+  }
+
+  // UnotifyMonitor does not intercept signal exits, so external SIGKILL leaves
+  // stack_trace() empty even with CollectStacktracesOnKill(true).
+  {
+    PolicyBuilder builder = CreateDefaultPermissiveTestPolicy(path);
+    builder.CollectStacktracesOnSignal(false);
+    builder.CollectStacktracesOnKill(true);
+    SAPI_ASSERT_OK_AND_ASSIGN(auto policy, builder.TryBuild());
+    Sandbox2 s2(std::make_unique<Executor>(path, args), std::move(policy));
+    ASSERT_THAT(s2.EnableUnotifyMonitor(), absl_testing::IsOk());
+    ASSERT_TRUE(s2.RunAsync());
+    ASSERT_NO_FATAL_FAILURE(wait_until_symbolize_sleeping(s2.pid()));
+    ASSERT_EQ(kill(s2.pid(), SIGKILL), 0);
+    Result result = s2.AwaitResult();
+    EXPECT_THAT(result.final_status(), Eq(Result::SIGNALED));
+    EXPECT_THAT(result.reason_code(), Eq(SIGKILL));
+    EXPECT_THAT(result.stack_trace(), IsEmpty());
+  }
 }
 
 INSTANTIATE_TEST_SUITE_P(
