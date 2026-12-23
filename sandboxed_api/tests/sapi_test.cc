@@ -964,6 +964,54 @@ TEST_P(SandboxTest, ProtoPtrBeforeSkipsSandboxeeReserialization) {
   EXPECT_THAT(none_out.output(), Eq("ReadOnlyInputReadOnlyInput"));
 }
 
+TEST_P(SandboxTest, ProtoPtrAfterAndUnallocatedPtrNone) {
+  StringopSandbox sandbox(GetDefaultConfig());
+  ASSERT_THAT(sandbox.Init(), IsOk());
+  StringopApi api(&sandbox);
+
+  // Unallocated default-constructed Proto with PtrAfter leaves an empty message
+  // on the sandboxee and synchronizes back cleanly.
+  {
+    v::Proto<stringop::StringDuplication> empty_out;
+    ASSERT_THAT(api.pb_duplicate_string(empty_out.PtrAfter()), IsOkAndHolds(0));
+    SAPI_ASSERT_OK_AND_ASSIGN(auto out, empty_out.GetMessage());
+    EXPECT_EQ(out.payload_case(), stringop::StringDuplication::PAYLOAD_NOT_SET);
+  }
+
+  // Explicitly allocated Proto with PtrAfter (without prior
+  // TransferToSandboxee) transfers type metadata and skips parsing input bytes.
+  {
+    stringop::StringDuplication dup;
+    dup.set_input("StaleInput");
+    SAPI_ASSERT_OK_AND_ASSIGN(
+        auto proto, v::Proto<stringop::StringDuplication>::FromMessage(dup));
+    ASSERT_THAT(sandbox.Allocate(&proto, /*automatic_free=*/true), IsOk());
+    ASSERT_THAT(api.pb_duplicate_string(proto.PtrAfter()), IsOkAndHolds(0));
+    SAPI_ASSERT_OK_AND_ASSIGN(auto out, proto.GetMessage());
+    EXPECT_EQ(out.payload_case(), stringop::StringDuplication::PAYLOAD_NOT_SET);
+  }
+
+  // Passing PtrNone on an unallocated Proto fails with FailedPrecondition.
+  {
+    v::Proto<stringop::StringDuplication> unalloc;
+    EXPECT_THAT(api.pb_duplicate_string(unalloc.PtrNone()),
+                StatusIs(absl::StatusCode::kFailedPrecondition));
+  }
+}
+
+TEST_P(SandboxTest, UnallocatedNonProtoPtrNonePassesNullptr) {
+  SapiTestSandbox sandbox(GetDefaultConfig());
+  ASSERT_THAT(sandbox.Init(), IsOk());
+  SapiTestApi api(&sandbox);
+
+  v::Int present(5);
+  v::Int unallocated(42);
+  EXPECT_THAT(
+      api.accumulate(present.PtrBefore(), unallocated.PtrNone(), nullptr,
+                     nullptr, nullptr, nullptr, nullptr, nullptr),
+      IsOkAndHolds(5));
+}
+
 TEST_P(SandboxTest, MapFd) {
   sapi::file_util::fileops::FDCloser dev_null(open("/dev/null", O_WRONLY));
   ASSERT_NE(dev_null.get(), -1);

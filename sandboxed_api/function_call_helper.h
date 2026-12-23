@@ -53,8 +53,11 @@ class FunctionCallPreparer {
         // This will also make sure that the protobuf is freed afterwards.
         const bool read_only =
             (call.arg_flags[i] & FuncCall::kArgFlagReadOnly) != 0;
+        const bool write_only =
+            (call.arg_flags[i] & FuncCall::kArgFlagWriteOnly) != 0;
         arg_values_[i] = GetDeserializedProto(
-            reinterpret_cast<LenValStruct*>(call.args[i].arg_int), read_only);
+            reinterpret_cast<LenValStruct*>(call.args[i].arg_int), read_only,
+            write_only);
       } else if (call.arg_type[i] == v::Type::kFloat) {
         arg_values_[i] = reinterpret_cast<const void*>(&call.args[i].arg_float);
       } else {
@@ -120,8 +123,8 @@ class FunctionCallPreparer {
   };
 
   // Deserializes the protobuf argument.
-  google::protobuf::MessageLite** GetDeserializedProto(LenValStruct* src,
-                                             bool read_only) {
+  google::protobuf::MessageLite** GetDeserializedProto(LenValStruct* src, bool read_only,
+                                             bool write_only) {
     ProtoArg proto_arg;
     if (!proto_arg.ParseFromArray(src->data, src->size)) {
       LOG(FATAL) << "Unable to parse ProtoArg.";
@@ -135,7 +138,8 @@ class FunctionCallPreparer {
         google::protobuf::MessageFactory::generated_factory()->GetPrototype(desc)->New();
     LOG_IF(FATAL, deserialized_proto == nullptr)
         << "Unable to create deserialized proto for " << proto_arg.full_name();
-    if (!deserialized_proto->ParseFromString(proto_arg.protobuf_data())) {
+    if (!write_only &&
+        !deserialized_proto->ParseFromString(proto_arg.protobuf_data())) {
       LOG(FATAL) << "Unable to deserialized proto for "
                  << proto_arg.full_name();
     }

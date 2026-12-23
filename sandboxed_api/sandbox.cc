@@ -79,11 +79,14 @@ absl::Status SandboxBase::SynchronizePtrBefore(v::Ptr* p) {
     ABSL_RETURN_IF_ERROR(Allocate(p->GetPointedVar(), /*automatic_free=*/true));
   }
 
-  // Allocation occurs during both before/after synchronization modes. But the
-  // memory is transferred to the sandboxee only if v::Ptr::kSyncBefore was
-  // requested.
+  // Allocation occurs during both before/after synchronization modes. For most
+  // types the memory is transferred only when v::Ptr::kSyncBefore is set;
+  // v::Proto also transfers on kSyncAfter so the sandboxee receives an
+  // initialized LenValStruct with the protobuf type name (input payload
+  // parsing is skipped via FuncCall::kArgFlagWriteOnly).
   // NOLINTNEXTLINE(clang-diagnostic-deprecated-declarations)
-  if ((p->GetSyncType() & v::Ptr::kSyncBefore) == 0) {
+  if ((p->GetSyncType() & v::Ptr::kSyncBefore) == 0 &&
+      p->GetPointedVar()->GetType() != v::Type::kProto) {
     return absl::OkStatus();
   }
 
@@ -151,6 +154,15 @@ absl::Status SandboxBase::Call(
       if (v::Var* pvar = parg->GetPointedVar(); pvar != nullptr) {
         rfcall.aux_type[i] = pvar->GetType();
         rfcall.aux_size[i] = pvar->GetSize();
+        if (pvar->GetType() == v::Type::kProto) {
+          if (parg->GetSyncType() == v::Ptr::kSyncAfter) {
+            rfcall.arg_flags[i] |= FuncCall::kArgFlagWriteOnly;
+          } else if (parg->GetSyncType() == v::Ptr::kSyncNone &&
+                     pvar->GetRemote() == nullptr) {
+            return absl::FailedPreconditionError(
+                "Trying to pass an unallocated protobuf with PtrNone()");
+          }
+        }
       }
       if (parg->GetSyncType() == v::Ptr::kSyncBefore) {
         rfcall.arg_flags[i] |= FuncCall::kArgFlagReadOnly;

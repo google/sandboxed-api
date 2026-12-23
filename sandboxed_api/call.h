@@ -73,6 +73,9 @@ struct FuncCall {
   // Set when the host passed a `PtrBefore()` pointer and will not read the
   // pointee back after the call.
   static constexpr uint8_t kArgFlagReadOnly = 1 << 0;
+  // Set when the host passed a `PtrAfter()` pointer for a `v::Proto` argument
+  // (the sandboxee leaves the message cleared instead of parsing input bytes).
+  static constexpr uint8_t kArgFlagWriteOnly = 1 << 1;
 
   // Function to be called.
   char func[kFuncNameMax];
