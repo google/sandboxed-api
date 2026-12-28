@@ -688,6 +688,9 @@ bool GeneratorFactory::runInvocation(
            // TODO(b/461580283): Remove once r625069 lands in stable crosstool.
            "__builtin_ia32_tmmultf32ps_internal=",
 
+           // MOVDIRI (parameter types changed in LLVM PR #254616)
+           "__builtin_ia32_directstore_u64=",
+
            // Trick <prfchwintrin.h> from being included by defining its header
            // guard.
            "__PRFCHWINTRIN_H",
