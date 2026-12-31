@@ -88,9 +88,9 @@ std::string ConcatenateAll(char* const* arr) {
 }
 
 #ifdef __ELF__
-extern "C" void __gcov_dump() ABSL_ATTRIBUTE_WEAK;
-extern "C" void __gcov_flush() ABSL_ATTRIBUTE_WEAK;
-extern "C" void __gcov_reset() ABSL_ATTRIBUTE_WEAK;
+extern "C" ABSL_ATTRIBUTE_WEAK void __gcov_dump();
+extern "C" ABSL_ATTRIBUTE_WEAK void __gcov_flush();
+extern "C" ABSL_ATTRIBUTE_WEAK void __gcov_reset();
 #endif
 
 void ResetCoverageData() {
